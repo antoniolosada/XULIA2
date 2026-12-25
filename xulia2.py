@@ -508,7 +508,7 @@ class VoiceControlAssistant:
             'comillas','comillassimples','mas','menos','asterisco','dolar','abrirparentesis','cerrarparentesis','abrirllave','cerrarllave',
             'abrircorchete','cerrarcorchete','subrayado','subrrayado','barrainvertida','barra','arroba','porcentaje','sostenido','euro','mayorque','menorque','iguala','ampersan',
             'abrirexclamacion','cerrarexclamacion','abririnterrogacion','cerrarinterrogacion','barravertical','cerilla','primero','primera','angulo',
-            'punto','coma','puntoycoma','dospuntos','puntoyaparte','acento','grave','circunflejo','dieresis'
+            'punto','coma','puntoycoma','dospuntos','puntoyaparte','acento','acentotilde','grave','circunflejo','dieresis'
         ])
         self.command_queue = Queue()
         self.icon = None
@@ -948,7 +948,7 @@ class VoiceControlAssistant:
 
         # Map simple spelling words to characters
         spell_map = {
-            'alicante':'a','bilbao':'b','cadiz':'c','dinamarca':'d','españa':'e','francia':'f','gerona':'g','huelva':'h','italia':'i','jaen':'j',
+            'alicante':'a','bilbao':'b','cadiz':'c','dinamarca':'d','españa':'e','espana':'e','francia':'f','gerona':'g','huelva':'h','italia':'i','jaen':'j',
             'kilo':'k','llamar':'l','madrid':'m','navarra':'n','oviedo':'o','portugal':'p','queso':'q','roma':'r','sevilla':'s','toledo':'t','unico':'u',
             'valencia':'v','uvedoble':'w','equis':'x','yugoslavia':'y','zaragoza':'z','nono':'ñ','espacio':' ',
         }
@@ -1007,6 +1007,7 @@ class VoiceControlAssistant:
         self._command_handlers['acento'] = lambda m, t, n: (setattr(self, 'pending_accent', 'acento') or self._update_tray_icon() or self.notify('Modo acento activado (agudo)') or True)
         self._command_handlers['grave'] = lambda m, t, n: (setattr(self, 'pending_accent', 'grave') or self._update_tray_icon() or self.notify('Modo acento activado (grave)') or True)
         self._command_handlers['circunflejo'] = lambda m, t, n: (setattr(self, 'pending_accent', 'circunflejo') or self._update_tray_icon() or self.notify('Modo acento activado (circunflejo)') or True)
+        self._command_handlers['acentotilde'] = lambda m, t, n: (setattr(self, 'pending_accent', 'tilde') or self._update_tray_icon() or self.notify('Modo acento activado (tilde)') or True)
         self._command_handlers['dieresis'] = lambda m, t, n: (setattr(self, 'pending_accent', 'dieresis') or self._update_tray_icon() or self.notify('Modo acento activado (diéresis)') or True)
 
         self._repeatable_command_keys = {
@@ -1724,7 +1725,7 @@ class VoiceControlAssistant:
     def _apply_accent(self, ch: str, accent: str) -> str:
         """Return the character `ch` modified by the given accent type if applicable.
 
-        `accent` is one of: 'acento' (acute), 'grave', 'circunflejo', 'dieresis'.
+        `accent` is one of: 'acento' (acute), 'grave', 'circunflejo', 'dieresis', 'tilde'.
         If no accented variant exists, returns the original `ch`.
         """
         if not ch or len(ch) != 1:
@@ -1735,6 +1736,7 @@ class VoiceControlAssistant:
             'grave': {'a':'à','e':'è','i':'ì','o':'ò','u':'ù'},
             'circunflejo': {'a':'â','e':'ê','i':'î','o':'ô','u':'û'},
             'dieresis': {'a':'ä','e':'ë','i':'ï','o':'ö','u':'ü'},
+            'tilde': {'a':'ã','o':'õ','n':'ñ'},
         }
         table = mapping.get(accent, {})
         accented = table.get(lower)
@@ -3256,6 +3258,7 @@ class VoiceControlAssistant:
                 'veinticuatro': 24, 'veinticinco': 25, 'veintiseis': 26, 'veintiséis': 26,
                 'veintisiete': 27, 'veintiocho': 28, 'veintinueve': 29, 'treinta': 30
             }
+            words.update(NUMEROS_PT)
             if t.isdigit():
                 try:
                     n = int(t)
