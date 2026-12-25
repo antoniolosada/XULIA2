@@ -30,7 +30,7 @@ except Exception:
                 pass
 import traceback
 from collections import OrderedDict
-from status_panel import (StatusPanel, PanelState, accent_glyph, mode_from_state, panel_enabled,
+from status_panel import (StatusPanel, PanelState, accent_glyph, mode_from_state, panel_enabled, texts_for,
                           AMARILLO as PANEL_AMARILLO, BLANCO as PANEL_BLANCO)
 import webbrowser
 import tempfile
@@ -1018,6 +1018,8 @@ class VoiceControlAssistant:
         chips = []
         if getattr(self, '_pending_repeat', None):
             chips.append(("×%d" % self._pending_repeat, True, PANEL_AMARILLO))
+        if getattr(self, 'mouse_direction', None):
+            chips.append((texts_for(self.language)['mouse'], True, PANEL_AMARILLO))
         for flag, label in (('_ctrl_down', 'Ctrl'), ('_alt_down', 'Alt'), ('_altgr_down', 'AltGr')):
             if getattr(self, flag, False):
                 chips.append((label, True, PANEL_AMARILLO))
@@ -1520,11 +1522,13 @@ class VoiceControlAssistant:
                             except Exception:
                                 matched_text = ''
                             print(f"Comando reconocido (deletrear): key='{key}' matched='{matched_text}' text='{text}'")
-                            self._panel_last = (time.time(), text, 'done')
+                            self._panel_last = (time.time(), text, None)
                             handled = self._dispatch_command_handler(key, handler, match, stripped_spell, normalized_spell)
                             if handled:
+                                self._panel_last = (time.time(), text, 'done')
                                 return
                         except Exception as e:
+                            self._panel_last = (time.time(), text, 'failed')
                             print(f"Error handling spell command '{key}': {e}")
                             traceback.print_exc()
                             return
@@ -1550,10 +1554,11 @@ class VoiceControlAssistant:
                             except Exception:
                                 matched_text = ''
                             print(f"Comando reconocido: key='{key}' matched='{matched_text}' text='{text}'")
-                            self._panel_last = (time.time(), text, 'done')
+                            self._panel_last = (time.time(), text, None)
                             # Pass the stripped text to handlers so they receive the command without the word 'comando'
                             handled = self._dispatch_command_handler(key, handler, match, stripped, normalized)
                             if handled:
+                                self._panel_last = (time.time(), text, 'done')
                                 # If a single-use shift was active, release it after handling the next command
                                 try:
                                     if getattr(self, '_single_shift', False) and key != 'una_mayuscula':
@@ -1565,6 +1570,7 @@ class VoiceControlAssistant:
                                     pass
                                 return
                         except Exception as e:
+                            self._panel_last = (time.time(), text, 'failed')
                             print(f"Error handling command '{key}': {e}")
                             traceback.print_exc()
                             return
