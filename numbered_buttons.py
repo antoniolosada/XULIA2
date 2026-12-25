@@ -13,6 +13,7 @@ Numeración CONTENIDO PRIMERO: en un navegador la búsqueda en anchura halla el 
 pestañas, favoritos) antes que la página; los elementos dentro de un Document se numeran primero.
 """
 import collections
+import copy
 import ctypes
 import os
 import time
@@ -217,9 +218,10 @@ class Enumeration:
         self.note = ""
 
 
-def enumerate_targets(hwnd, area, show_close_tab=False):
+def enumerate_targets(hwnd, area, show_close_tab=False, on_found=None):
     """Recorre la ventana `hwnd` (y sus ventanas de render) y devuelve una Enumeration. Corre en un
-    hilo de fondo; ver collect_targets para llamarla con tope de tiempo."""
+    hilo de fondo; ver collect_targets para llamarla con tope de tiempo. `on_found` recibe una copia en cuanto
+    termina la búsqueda, antes de las comprobaciones de fantasmas (que en una página lenta pueden no caber)."""
     uc, uia = load_uia()
     cache = _make_cache(uia)
     walker = uia.RawViewWalker
@@ -381,7 +383,9 @@ def enumerate_targets(hwnd, area, show_close_tab=False):
         room -= min(len(chrome_ok), CHROME_RESERVE)
     out.targets = content_ok[:room]
     out.targets += chrome_ok[:br.MAX_ELEMENTS - len(out.targets)]
-    out.visited = visited
+    out.visited, out.elapsed = visited, time.time() - started
+    if on_found:
+        on_found(copy.copy(out))
     find_ghosts(out, hwnd, started)   # capas, superposiciones y enlaces repetidos, antes de dibujar
     out.elapsed = time.time() - started
     return out
@@ -407,7 +411,7 @@ def collect_targets(hwnd, show_close_tab=False):
 
     def work():
         try:
-            box["result"] = enumerate_targets(hwnd, area, show_close_tab)
+            box["result"] = enumerate_targets(hwnd, area, show_close_tab, lambda found: box.update(found=found))
         except Exception as exc:
             box["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -415,10 +419,14 @@ def collect_targets(hwnd, show_close_tab=False):
     worker.start()
     worker.join(ENUM_TIMEOUT)
     if worker.is_alive():
-        return None, f"tiempo agotado en la enumeración UIA ({ENUM_TIMEOUT:.0f} s)"
-    if "error" in box:
+        if "found" not in box:
+            return None, f"tiempo agotado en la enumeración UIA ({ENUM_TIMEOUT:.0f} s)"
+        result = box["found"]   # con algún fantasma de más, pero con números
+        result.note = "sin tiempo para las comprobaciones previas"
+    elif "error" in box:
         return None, "error en la enumeración: " + box["error"]
-    result = box["result"]
+    else:
+        result = box["result"]
     if not result.targets:
         return None, "ningún elemento clicable encontrado"
     return result, ""
@@ -737,7 +745,7 @@ class NumberedButtons:
         self.window_changed = False   # el último clic no se hizo porque hay otra ventana delante
         self._hwnd = None             # la ventana numerada
         self._timer = None
-        self._generation = 0      # cada show() la sube: una comprobación de fondo vieja se descarta sola
+        self._generation = 0      # cada show() y cada hide() la suben: una comprobación vieja se descarta sola
 
     @property
     def targets(self):
@@ -746,6 +754,8 @@ class NumberedButtons:
     def show(self):
         """Numera la ventana en primer plano. Devuelve cuántos elementos numeró (0 = nada o error)."""
         self.reason = ""
+        self._generation += 1     # desde ya: la comprobación de la pantalla anterior no puede redibujar la suya
+        generation = self._generation
         hwnd = user32.GetForegroundWindow()
         result, why = collect_targets(hwnd)
         # Chromium solo construye el árbol de accesibilidad de la página cuando nota un cliente, y la
@@ -773,8 +783,6 @@ class NumberedButtons:
         # los números salen YA; la comprobación de fondo (~33 ms por punto) esconde después los cubiertos
         if any(target.is_content for target in result.targets):
             import threading
-            self._generation += 1
-            generation = self._generation
             threading.Thread(target=self._check_in_background, args=(result, hwnd, self.covered, generation),
                              daemon=True).start()
         return len(result.targets)
@@ -827,6 +835,7 @@ class NumberedButtons:
 
     def hide(self):
         self.active = False
+        self._generation += 1
         self._stop_timer()
         self.overlay.hide()
 

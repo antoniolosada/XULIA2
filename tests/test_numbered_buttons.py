@@ -3,6 +3,7 @@ Sin ventanas ni ratón: python -m unittest discover -s tests
 """
 import os
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -154,6 +155,46 @@ class Clicking(unittest.TestCase):
         nb.user32.GetSystemMetrics = lambda index: 1000
         with self.assertRaises(OSError):
             nb._send_mouse((10, 10), 0)
+
+
+class SlowPages(unittest.TestCase):
+    """La búsqueda terminó, pero las comprobaciones previas no caben en el tiempo: tiene que haber números."""
+    def test_numbers_are_shown_without_the_checks(self):
+        found = nb.Enumeration()
+        found.targets = ["uno", "dos"]
+        def enumerate_targets(hwnd, area, show_close_tab, on_found):
+            on_found(found)
+            time.sleep(1)
+        with mock.patch.object(nb, "enumerate_targets", enumerate_targets), mock.patch.object(nb, "ENUM_TIMEOUT", 0.1):
+            result, why = nb.collect_targets(12345)
+        self.assertEqual((result.targets, why), (["uno", "dos"], ""))
+
+
+class OldChecks(unittest.TestCase):
+    """La comprobación de la página anterior termina cuando ya se numeró otra ventana."""
+    def test_it_does_not_redraw_the_old_numbers(self):
+        def page(content):
+            result = nb.Enumeration()
+            result.targets = [mock.Mock(is_content=content, rect=nb.Rect(0, 0, 10, 10))]
+            return result, ""
+        release, finished = threading.Event(), threading.Event()
+        def check_points(result, hwnd, covered, current, log):
+            release.wait(2)
+            finished.set()
+            return True
+        buttons = nb.NumberedButtons(mock.Mock(), lambda: None, log=lambda *a: None)
+        self.addCleanup(buttons.hide)
+        buttons.overlay = mock.Mock()
+        with mock.patch.object(nb, "check_points", check_points), mock.patch.object(nb, "class_name", lambda hwnd: ""), \
+                mock.patch.object(nb, "monitor_rect", lambda hwnd: None):
+            with mock.patch.object(nb, "collect_targets", lambda hwnd: page(True)):
+                buttons.show()
+            with mock.patch.object(nb, "collect_targets", lambda hwnd: page(False)):
+                buttons.show()          # un diálogo nativo: no lanza comprobación propia
+            release.set()
+            self.assertTrue(finished.wait(2))
+            time.sleep(0.05)
+        buttons.overlay.redraw.assert_not_called()
 
 
 class EveryNumber(unittest.TestCase):
