@@ -434,11 +434,11 @@ _TEENS = {
     "diez": 10, "once": 11, "doce": 12, "trece": 13, "catorce": 14, "quince": 15, "dieciseis": 16, "diecisiete": 17,
     "dieciocho": 18, "diecinueve": 19, "veinte": 20, "veintiuno": 21, "veintiun": 21, "veintidos": 22, "veintitres": 23,
     "veinticuatro": 24, "veinticinco": 25, "veintiseis": 26, "veintisiete": 27, "veintiocho": 28, "veintinueve": 29,
-    "dez": 10, "onze": 11, "doze": 12, "treze": 13, "quatorze": 14, "quinze": 15, "dezesseis": 16, "dezasseis": 16,
+    "dez": 10, "onze": 11, "doze": 12, "treze": 13, "catorze": 14, "quatorze": 14, "quinze": 15, "dezesseis": 16, "dezasseis": 16,
     "dezessete": 17, "dezassete": 17, "dezoito": 18, "dezenove": 19, "dezanove": 19, "vinte": 20,
 }
 _TENS = {"treinta": 30, "cuarenta": 40, "cincuenta": 50, "sesenta": 60, "setenta": 70, "ochenta": 80, "noventa": 90,
-         "trinta": 30, "quarenta": 40, "cinquenta": 50, "sessenta": 60, "oitenta": 80}
+         "vinte": 20, "trinta": 30, "quarenta": 40, "cinquenta": 50, "sessenta": 60, "oitenta": 80}
 
 
 def _plain(text):
@@ -500,7 +500,9 @@ def _send_mouse(point, button_flag):
     nx = int((point[0] - left) * 65535 / max(1, width - 1))
     ny = int((point[1] - top) * 65535 / max(1, height - 1))
     event = _Input(type=0, mi=_MouseInput(nx, ny, 0, _MOVE | _ABSOLUTE | _VIRTUALDESK | button_flag, 0, 0))
-    user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_Input))
+    if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_Input)) != 1:
+        # p. ej. la ventana es de un programa abierto como administrador
+        raise OSError("Windows no permitió el clic en esta ventana")
 
 
 def physical_click(point):
@@ -515,8 +517,9 @@ def physical_click(point):
     _send_mouse(point, _MOUSEEVENTF_LEFTUP)
 
 
-def _act_by_pattern(element):
-    """Invoke, Toggle, Select o Expand/Collapse: lo primero que el elemento admita. False si ninguno."""
+def _act_by_pattern(element, acting):
+    """Invoke, Toggle, Select o Expand/Collapse: lo primero que el elemento admita. Llama a `acting()` justo
+    antes de actuar. False si no admite ninguno."""
     uc, _ = load_uia()
 
     def pattern(pattern_id, interface):
@@ -528,19 +531,24 @@ def _act_by_pattern(element):
 
     p = pattern(_PATTERN_INVOKE, uc.IUIAutomationInvokePattern)
     if p:
+        acting()
         p.Invoke()
         return True
     p = pattern(_PATTERN_TOGGLE, uc.IUIAutomationTogglePattern)
     if p:
+        acting()
         p.Toggle()
         return True
     p = pattern(_PATTERN_SELECTION_ITEM, uc.IUIAutomationSelectionItemPattern)
     if p:
+        acting()
         p.Select()
         return True
     p = pattern(_PATTERN_EXPAND_COLLAPSE, uc.IUIAutomationExpandCollapsePattern)
     if p:
-        if p.CurrentExpandCollapseState == uc.ExpandCollapseState_Expanded:
+        expanded = p.CurrentExpandCollapseState == uc.ExpandCollapseState_Expanded
+        acting()
+        if expanded:
             p.Collapse()
         else:
             p.Expand()
@@ -549,20 +557,41 @@ def _act_by_pattern(element):
 
 
 def act_by_pattern(element):
-    """_act_by_pattern con tiempo máximo."""
+    """_act_by_pattern con tiempo máximo. True si actuó O PUDO ACTUAR: un botón que abre un diálogo no vuelve
+    hasta que se cierra, y uno que cierra su ventana puede dar error después de cerrarla. Un clic físico de
+    refuerzo caería entonces en el diálogo nuevo o en la ventana de debajo."""
+    import threading
+    acted = threading.Event()
+
+    def work():
+        try:
+            _act_by_pattern(element, acted.set)
+        except Exception:
+            pass
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(CLICK_PATTERN_TIMEOUT)
+    return acted.is_set()
+
+
+def current_rect(element, timeout=0.3):
+    """Rectángulo ACTUAL del elemento, o None si ya no está o no contesta a tiempo."""
     import threading
     box = {}
 
     def work():
         try:
-            box["ok"] = _act_by_pattern(element)
+            r = element.CurrentBoundingRectangle
+            if not element.CurrentIsOffscreen and r.right > r.left and r.bottom > r.top:
+                box["rect"] = Rect.from_ltrb(r.left, r.top, r.right, r.bottom)
         except Exception:
-            box["ok"] = False
+            pass
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
-    worker.join(CLICK_PATTERN_TIMEOUT)
-    return bool(box.get("ok"))
+    worker.join(timeout)
+    return box.get("rect")
 
 
 # --- la ventana de números ------------------------------------------------------------------
@@ -675,7 +704,7 @@ class NumberOverlay:
         for i, (x, y, w, h) in spots.items():
             x, y = x - self._bounds.x, y - self._bounds.y
             x = max(0, min(x, self._bounds.width - w))
-            y = max(0, y)
+            y = max(0, min(y, self._bounds.height - h))
             self.canvas.create_rectangle(x, y, x + w, y + h, fill="#ffeb3b", outline="black")
             self.canvas.create_text(x + w // 2, y + h // 2, text=str(i + 1), font=font, fill="black")
 
@@ -705,6 +734,8 @@ class NumberedButtons:
         self.covered = []
         self.reason = ""          # por qué show() devolvió 0 (va al registro)
         self.active = False
+        self.window_changed = False   # el último clic no se hizo porque hay otra ventana delante
+        self._hwnd = None             # la ventana numerada
         self._timer = None
         self._generation = 0      # cada show() la sube: una comprobación de fondo vieja se descarta sola
 
@@ -733,6 +764,7 @@ class NumberedButtons:
             self.hide()
             return 0
         self.enumeration, self.covered, self.active = result, [False] * len(result.targets), True
+        self._hwnd = hwnd
         self.overlay.show(result.targets, self.covered, monitor_rect(hwnd))
         self._restart_timer()
         self.log(f"Botones: {len(result.targets)} numerados en {result.elapsed:.2f} s ({result.visited} nodos)")
@@ -759,12 +791,20 @@ class NumberedButtons:
 
     def click(self, number):
         """Hace clic en el elemento `number`. True solo si lo consiguió (entonces se sigue en el modo)."""
+        self.window_changed = False
+        self._stop_timer()   # los números no pueden apagarse a mitad del clic y de la renumeración
         targets = self.targets
         if not 1 <= number <= len(targets):
+            self._restart_timer()
             self.reason = f"el número {number} no existe (hay {len(targets)})"
             return False
         if self.is_covered(number):
+            self._restart_timer()
             self.reason = f"el número {number} estaba cubierto por otra cosa"
+            return False
+        if user32.GetForegroundWindow() != self._hwnd:
+            self.window_changed = True
+            self.reason = "la ventana cambió: estos son los números nuevos"
             return False
         target = targets[number - 1]
         # contenido web: el Invoke de UIA muchas veces no dispara el manejador de clic de la página,
@@ -772,27 +812,32 @@ class NumberedButtons:
         # tape o dónde esté el cursor, y el clic físico queda de refuerzo.
         try:
             if target.is_content:
-                physical_click(target.point)
+                rect = current_rect(target.element)   # la página pudo desplazarse desde que se numeró
+                moved = rect is not None and rect != target.rect
+                physical_click((rect.x + rect.width // 2, rect.y + rect.height // 2) if moved else target.point)
                 return True
             if act_by_pattern(target.element):
                 return True
             physical_click(target.point)
             return True
         except Exception as exc:
+            self._restart_timer()
             self.reason = f"error al hacer clic: {exc}"
             return False
 
     def hide(self):
         self.active = False
+        self._stop_timer()
+        self.overlay.hide()
+
+    def _stop_timer(self):
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        self.overlay.hide()
 
     def _restart_timer(self):
         import threading
-        if self._timer is not None:
-            self._timer.cancel()
+        self._stop_timer()
         self._timer = threading.Timer(AUTO_HIDE_SECONDS, self._auto_hide)
         self._timer.daemon = True
         self._timer.start()

@@ -1,9 +1,11 @@
-"""Pruebas de las partes puras de numbered_buttons.py (números hablados y colocación de etiquetas).
-Sin UI Automation ni ventanas: python -m unittest discover -s tests
+"""Pruebas de las partes puras de numbered_buttons.py (números hablados, colocación de etiquetas) y del clic, con UI Automation falsa.
+Sin ventanas ni ratón: python -m unittest discover -s tests
 """
 import os
 import sys
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import numbered_buttons as nb  # noqa: E402
@@ -69,6 +71,102 @@ class ShowPattern(unittest.TestCase):
     def test_with_a_name_it_is_not_show(self):
         for text in ("botón guardar", "botões salvar", "clicar botões", "cancelar"):
             self.assertFalse(self.pattern.search(text), text)
+
+
+class _Element:
+    """Elemento UIA falso: `invoke` es lo que hace su Invoke (None = no admite ningún patrón)."""
+    def __init__(self, invoke=None, rect=(10, 10, 60, 30)):
+        self.invoke, self.rect = invoke, rect
+        self.CurrentIsOffscreen = False
+
+    @property
+    def CurrentBoundingRectangle(self):
+        left, top, right, bottom = self.rect
+        return mock.Mock(left=left, top=top, right=right, bottom=bottom)
+
+    def GetCurrentPattern(self, pattern_id):
+        if self.invoke and pattern_id == nb._PATTERN_INVOKE:
+            return mock.Mock(QueryInterface=lambda interface: mock.Mock(Invoke=self.invoke))
+        return None
+
+
+class Clicking(unittest.TestCase):
+    WINDOW = 500
+
+    def setUp(self):
+        self.clicks, self.foreground = [], self.WINDOW
+        for name, value in (("physical_click", self.clicks.append), ("load_uia", lambda: (mock.MagicMock(), None)),
+                            ("CLICK_PATTERN_TIMEOUT", 0.2), ("user32", mock.Mock(GetForegroundWindow=lambda: self.foreground))):
+            patcher = mock.patch.object(nb, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def controller(self, element, is_content=False):
+        buttons = nb.NumberedButtons(mock.Mock(), lambda: None, log=lambda *a: None)
+        self.addCleanup(buttons.hide)
+        rect = nb.Rect.from_ltrb(10, 10, 60, 30)
+        buttons.enumeration = mock.Mock(targets=[mock.Mock(element=element, is_content=is_content, rect=rect, point=(35, 20))])
+        buttons.covered, buttons.active, buttons._hwnd = [False], True, self.WINDOW
+        return buttons
+
+    def test_a_button_that_opens_a_dialog_is_not_clicked_twice(self):
+        opened = []
+        def invoke():
+            opened.append(1)
+            time.sleep(0.6)          # Invoke no vuelve mientras el diálogo está abierto
+        self.assertTrue(self.controller(_Element(invoke)).click(1))
+        self.assertEqual((len(opened), self.clicks), (1, []))
+
+    def test_a_button_that_closes_its_window_is_not_clicked_twice(self):
+        def invoke():
+            raise OSError("la ventana ya no existe")
+        self.assertTrue(self.controller(_Element(invoke)).click(1))
+        self.assertEqual(self.clicks, [])
+
+    def test_without_a_pattern_the_physical_click_is_used(self):
+        self.assertTrue(self.controller(_Element()).click(1))
+        self.assertEqual(self.clicks, [(35, 20)])
+
+    def test_another_window_in_front_is_never_clicked(self):
+        buttons = self.controller(_Element(), is_content=True)
+        self.foreground = 900
+        self.assertFalse(buttons.click(1))
+        self.assertTrue(buttons.window_changed)
+        self.assertEqual(self.clicks, [])
+
+    def test_the_click_follows_an_element_that_moved(self):
+        self.assertTrue(self.controller(_Element(rect=(10, 210, 60, 230)), is_content=True).click(1))
+        self.assertEqual(self.clicks, [(35, 220)])
+
+    def test_the_numbers_do_not_expire_in_the_middle_of_a_click(self):
+        buttons = self.controller(_Element())
+        buttons._restart_timer()
+        buttons.click(1)
+        self.assertIsNone(buttons._timer)
+
+    def test_a_number_that_does_not_exist_keeps_the_time_limit(self):
+        buttons = self.controller(_Element())
+        self.assertFalse(buttons.click(7))
+        self.assertIsNotNone(buttons._timer)
+
+    def test_a_click_that_windows_refuses_is_reported(self):
+        nb.user32.SendInput = lambda *a: 0
+        nb.user32.GetSystemMetrics = lambda index: 1000
+        with self.assertRaises(OSError):
+            nb._send_mouse((10, 10), 0)
+
+
+class EveryNumber(unittest.TestCase):
+    TENS = {"es": "treinta cuarenta cincuenta sesenta setenta ochenta noventa", "pt": "vinte trinta quarenta cinquenta sessenta setenta oitenta noventa"}
+    UNITS = {"es": "uno dos tres cuatro cinco seis siete ocho nueve", "pt": "um dois três quatro cinco seis sete oito nove"}
+
+    def test_tens_and_units(self):
+        for lang, joint, first in (("es", "y", 30), ("pt", "e", 20)):
+            for i, ten in enumerate(self.TENS[lang].split()):
+                for unit, word in enumerate(self.UNITS[lang].split(), 1):
+                    with self.subTest(f"{ten} {joint} {word}"):
+                        self.assertEqual(nb.spoken_number(f"{ten} {joint} {word}"), first + 10 * i + unit)
+        self.assertEqual(nb.spoken_number("catorze"), 14)
 
 
 if __name__ == "__main__":

@@ -2511,7 +2511,7 @@ class VoiceControlAssistant:
     #   - el número HACE CLIC (antes solo movía el ratón);
     #   - el modo es CONTINUO: tras el clic se renumera, porque la pantalla acaba de cambiar;
     #   - "cancelar" sale, y cualquier otro comando reconocido sale del modo y se ejecuta.
-    _BUTTONS_CANCEL = re.compile(r"\b(cancelar|volver|voltar)\b", re.I)
+    _BUTTONS_CANCEL = re.compile(r"\s*(cancelar|volver|voltar)\s*", re.I)
 
     def _handle_buttons_show(self, match, text, normalized):
         """"mostrar botones": numera los elementos clicables de la ventana activa y entra en el modo."""
@@ -2552,7 +2552,7 @@ class VoiceControlAssistant:
         if show_pattern and show_pattern.search(stripped):
             self._handle_buttons_show(None, stripped, stripped.lower())
             return True
-        if self._BUTTONS_CANCEL.search(stripped):
+        if self._BUTTONS_CANCEL.fullmatch(stripped):
             self._buttons_exit()
             self.notify("Botones cerrados")
             return True
@@ -2573,6 +2573,9 @@ class VoiceControlAssistant:
             self.notify("Di un número o «cancelar»", toast=False)
             return True
         if self.numbered_buttons.click(number):
+            self._buttons_renumber()
+        elif self.numbered_buttons.window_changed:
+            self.notify(self.numbered_buttons.reason)
             self._buttons_renumber()
         else:
             self.notify(self.numbered_buttons.reason or f"No pude hacer clic en {number}")
