@@ -32,7 +32,8 @@ import traceback
 from collections import OrderedDict
 import webbrowser
 import tempfile
-from numbered_buttons import NumberedButtons, click_by_name, spoken_number
+from numbered_buttons import NumberedButtons, spoken_number
+from click_by_name import click_by_name
 
 # Default patterns used when no external patterns file is present
 DEFAULT_PATTERNS = {
@@ -2511,7 +2512,7 @@ class VoiceControlAssistant:
     #   - el número HACE CLIC (antes solo movía el ratón);
     #   - el modo es CONTINUO: tras el clic se renumera, porque la pantalla acaba de cambiar;
     #   - "cancelar" sale, y cualquier otro comando reconocido sale del modo y se ejecuta.
-    _BUTTONS_CANCEL = re.compile(r"\b(cancelar|volver|voltar)\b", re.I)
+    _BUTTONS_CANCEL = re.compile(r"\s*(cancelar|volver|voltar)\s*", re.I)
 
     def _handle_buttons_show(self, match, text, normalized):
         """"mostrar botones": numera los elementos clicables de la ventana activa y entra en el modo."""
@@ -2552,7 +2553,7 @@ class VoiceControlAssistant:
         if show_pattern and show_pattern.search(stripped):
             self._handle_buttons_show(None, stripped, stripped.lower())
             return True
-        if self._BUTTONS_CANCEL.search(stripped):
+        if self._BUTTONS_CANCEL.fullmatch(stripped):
             self._buttons_exit()
             self.notify("Botones cerrados")
             return True
@@ -2573,6 +2574,9 @@ class VoiceControlAssistant:
             self.notify("Di un número o «cancelar»", toast=False)
             return True
         if self.numbered_buttons.click(number):
+            self._buttons_renumber()
+        elif self.numbered_buttons.window_changed:
+            self.notify(self.numbered_buttons.reason)
             self._buttons_renumber()
         else:
             self.notify(self.numbered_buttons.reason or f"No pude hacer clic en {number}")
@@ -2620,30 +2624,34 @@ class VoiceControlAssistant:
     # --- Clic por nombre: "botón guardar", "clicar em salvar", "opción menú archivo" ---
     # Busca en la ventana activa un elemento clicable con ese nombre (sin mayúsculas ni acentos) y hace
     # clic SOLO si hay uno. Antes estos comandos solo movían el ratón hasta el botón.
-    _CLICK_WORDS = re.compile(r"\b(bot[oó]n|bot[oõ]es|bot[aã]o|clicar|clic|clique|pulsar|press|sobre|hacer|fazer|"
-                              r"opci[oó]n|op[cç][aã]o|men[uú])\b", re.I)
+    _CLICK_WORDS = re.compile(r"^(?:bot[oó]n(?:es)?|bot[oõ]es|bot[aã]o|clicar|clic|clique|pulsar|press|sobre|hacer|fazer|"
+                              r"opci[oó]n|op[cç][aã]o|men[uú]|en|em|no|na|el|la|o|a|do|da|de)\s+(?=\S)", re.I)
 
     def _name_to_click(self, phrase):
-        """Quita las palabras de mando y las preposiciones del principio: "clicar em salvar" -> "salvar"."""
-        words = self._CLICK_WORDS.sub(" ", phrase or "").strip()
-        while True:
-            shorter = re.sub(r"^(?:en|em|no|na|el|la|o|a|do|da|de)\s+", "", words, flags=re.I)
-            if shorter == words:
-                return words.strip()
-            words = shorter
+        """Quita las palabras de mando del principio: "clicar em salvar" -> "salvar". La última palabra se queda
+        siempre: en "botón menú" el nombre es "menú"."""
+        words = (phrase or "").strip()
+        while self._CLICK_WORDS.match(words):
+            words = self._CLICK_WORDS.sub("", words, count=1)
+        return words
 
     def _click_by_name(self, name):
         name = self._name_to_click(name)
-        if not name:
-            self.notify("No se detectó nombre de botón")
+        if re.fullmatch(r"(?:clicar|clic|clique)?", name, re.I):   # sin nombre: donde está el puntero, como en la 1.5
+            if name:
+                pyautogui.click()
+            else:
+                self.notify("No se detectó nombre de botón")
             return True
         status, detail = click_by_name(name)
         if status == "clicked":
-            self.notify(f"Clic en «{detail}»", toast=False)
+            self.notify(f"Clic en «{name}»", toast=False)
         elif status == "none":
             self.notify(f"No encontré «{name}» en esta ventana")
         elif status == "ambiguous":
-            self.notify(f"Hay {len(detail)} elementos llamados «{name}»: di «botones» y elige por número")
+            self.notify(f"Hay {detail} elementos llamados «{name}»: di «botones» y elige por número")
+        elif status == "incomplete":
+            self.notify(f"La ventana es muy grande para buscar «{name}» con seguridad: di «botones» y elige por número")
         else:
             self.notify(f"No pude hacer clic en «{name}»: {detail}")
         return True

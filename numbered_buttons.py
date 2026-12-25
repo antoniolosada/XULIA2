@@ -13,6 +13,7 @@ Numeración CONTENIDO PRIMERO: en un navegador la búsqueda en anchura halla el 
 pestañas, favoritos) antes que la página; los elementos dentro de un Document se numeran primero.
 """
 import collections
+import copy
 import ctypes
 import os
 import time
@@ -76,7 +77,7 @@ def window_rect(hwnd):
     return Rect.from_ltrb(r.left, r.top, r.right, r.bottom)
 
 
-def render_windows(window):
+def render_windows(window, include_own=False):
     """Ventanas de contenido web (Chrome_RenderWidgetHostHWND) que pertenecen a `window` pero la
     ventana de arriba NO alcanza: contenido alojado en OTRA ventana superior de otro proceso
     (WebView2 es multiproceso; en WhatsApp la ventana de render tiene otro PID). Si la render es de
@@ -88,7 +89,7 @@ def render_windows(window):
         if class_name(kid) != "Chrome_RenderWidgetHostHWND":
             return True
         root = user32.GetAncestor(kid, 2)   # GA_ROOT
-        if root == window:
+        if root == window and not include_own:
             return True
         root_title = window_title(root).strip().lower()
         if len(own_title) >= 3 and len(root_title) >= 3 and (own_title in root_title or root_title in own_title):
@@ -195,13 +196,11 @@ class _Node:
 
 class Target:
     """Un elemento numerable y lo que las fases siguientes necesitan saber de él."""
-    __slots__ = ("element", "point", "rect", "ctype", "is_content", "layer", "overlay", "doc", "serial", "url",
-                 "interactive")
+    __slots__ = ("element", "point", "rect", "ctype", "is_content", "layer", "overlay", "doc", "serial", "url")
 
     def __init__(self, element, point, rect, ctype, is_content, layer, overlay, doc, serial, url):
         self.element, self.point, self.rect, self.ctype = element, point, rect, ctype
         self.is_content, self.layer, self.overlay, self.doc, self.serial, self.url = is_content, layer, overlay, doc, serial, url
-        self.interactive = False
 
 
 class Enumeration:
@@ -219,9 +218,10 @@ class Enumeration:
         self.note = ""
 
 
-def enumerate_targets(hwnd, area, show_close_tab=False):
+def enumerate_targets(hwnd, area, show_close_tab=False, on_found=None):
     """Recorre la ventana `hwnd` (y sus ventanas de render) y devuelve una Enumeration. Corre en un
-    hilo de fondo; ver collect_targets para llamarla con tope de tiempo."""
+    hilo de fondo; ver collect_targets para llamarla con tope de tiempo. `on_found` recibe una copia en cuanto
+    termina la búsqueda, antes de las comprobaciones de fantasmas (que en una página lenta pueden no caber)."""
     uc, uia = load_uia()
     cache = _make_cache(uia)
     walker = uia.RawViewWalker
@@ -384,6 +384,10 @@ def enumerate_targets(hwnd, area, show_close_tab=False):
     out.targets = content_ok[:room]
     out.targets += chrome_ok[:br.MAX_ELEMENTS - len(out.targets)]
     out.visited, out.elapsed = visited, time.time() - started
+    if on_found:
+        on_found(copy.copy(out))
+    find_ghosts(out, hwnd, started)   # capas, superposiciones y enlaces repetidos, antes de dibujar
+    out.elapsed = time.time() - started
     return out
 
 
@@ -407,7 +411,7 @@ def collect_targets(hwnd, show_close_tab=False):
 
     def work():
         try:
-            box["result"] = enumerate_targets(hwnd, area, show_close_tab)
+            box["result"] = enumerate_targets(hwnd, area, show_close_tab, lambda found: box.update(found=found))
         except Exception as exc:
             box["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -415,10 +419,14 @@ def collect_targets(hwnd, show_close_tab=False):
     worker.start()
     worker.join(ENUM_TIMEOUT)
     if worker.is_alive():
-        return None, f"tiempo agotado en la enumeración UIA ({ENUM_TIMEOUT:.0f} s)"
-    if "error" in box:
+        if "found" not in box:
+            return None, f"tiempo agotado en la enumeración UIA ({ENUM_TIMEOUT:.0f} s)"
+        result = box["found"]   # con algún fantasma de más, pero con números
+        result.note = "sin tiempo para las comprobaciones previas"
+    elif "error" in box:
         return None, "error en la enumeración: " + box["error"]
-    result = box["result"]
+    else:
+        result = box["result"]
     if not result.targets:
         return None, "ningún elemento clicable encontrado"
     return result, ""
@@ -434,11 +442,11 @@ _TEENS = {
     "diez": 10, "once": 11, "doce": 12, "trece": 13, "catorce": 14, "quince": 15, "dieciseis": 16, "diecisiete": 17,
     "dieciocho": 18, "diecinueve": 19, "veinte": 20, "veintiuno": 21, "veintiun": 21, "veintidos": 22, "veintitres": 23,
     "veinticuatro": 24, "veinticinco": 25, "veintiseis": 26, "veintisiete": 27, "veintiocho": 28, "veintinueve": 29,
-    "dez": 10, "onze": 11, "doze": 12, "treze": 13, "quatorze": 14, "quinze": 15, "dezesseis": 16, "dezasseis": 16,
+    "dez": 10, "onze": 11, "doze": 12, "treze": 13, "catorze": 14, "quatorze": 14, "quinze": 15, "dezesseis": 16, "dezasseis": 16,
     "dezessete": 17, "dezassete": 17, "dezoito": 18, "dezenove": 19, "dezanove": 19, "vinte": 20,
 }
 _TENS = {"treinta": 30, "cuarenta": 40, "cincuenta": 50, "sesenta": 60, "setenta": 70, "ochenta": 80, "noventa": 90,
-         "trinta": 30, "quarenta": 40, "cinquenta": 50, "sessenta": 60, "oitenta": 80}
+         "vinte": 20, "trinta": 30, "quarenta": 40, "cinquenta": 50, "sessenta": 60, "oitenta": 80}
 
 
 def _plain(text):
@@ -500,7 +508,9 @@ def _send_mouse(point, button_flag):
     nx = int((point[0] - left) * 65535 / max(1, width - 1))
     ny = int((point[1] - top) * 65535 / max(1, height - 1))
     event = _Input(type=0, mi=_MouseInput(nx, ny, 0, _MOVE | _ABSOLUTE | _VIRTUALDESK | button_flag, 0, 0))
-    user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_Input))
+    if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_Input)) != 1:
+        # p. ej. la ventana es de un programa abierto como administrador
+        raise OSError("Windows no permitió el clic en esta ventana")
 
 
 def physical_click(point):
@@ -515,8 +525,9 @@ def physical_click(point):
     _send_mouse(point, _MOUSEEVENTF_LEFTUP)
 
 
-def _act_by_pattern(element):
-    """Invoke, Toggle, Select o Expand/Collapse: lo primero que el elemento admita. False si ninguno."""
+def _act_by_pattern(element, acting):
+    """Invoke, Toggle, Select o Expand/Collapse: lo primero que el elemento admita. Llama a `acting()` justo
+    antes de actuar. False si no admite ninguno."""
     uc, _ = load_uia()
 
     def pattern(pattern_id, interface):
@@ -528,19 +539,24 @@ def _act_by_pattern(element):
 
     p = pattern(_PATTERN_INVOKE, uc.IUIAutomationInvokePattern)
     if p:
+        acting()
         p.Invoke()
         return True
     p = pattern(_PATTERN_TOGGLE, uc.IUIAutomationTogglePattern)
     if p:
+        acting()
         p.Toggle()
         return True
     p = pattern(_PATTERN_SELECTION_ITEM, uc.IUIAutomationSelectionItemPattern)
     if p:
+        acting()
         p.Select()
         return True
     p = pattern(_PATTERN_EXPAND_COLLAPSE, uc.IUIAutomationExpandCollapsePattern)
     if p:
-        if p.CurrentExpandCollapseState == uc.ExpandCollapseState_Expanded:
+        expanded = p.CurrentExpandCollapseState == uc.ExpandCollapseState_Expanded
+        acting()
+        if expanded:
             p.Collapse()
         else:
             p.Expand()
@@ -549,20 +565,41 @@ def _act_by_pattern(element):
 
 
 def act_by_pattern(element):
-    """_act_by_pattern con tiempo máximo."""
+    """_act_by_pattern con tiempo máximo. True si actuó O PUDO ACTUAR: un botón que abre un diálogo no vuelve
+    hasta que se cierra, y uno que cierra su ventana puede dar error después de cerrarla. Un clic físico de
+    refuerzo caería entonces en el diálogo nuevo o en la ventana de debajo."""
+    import threading
+    acted = threading.Event()
+
+    def work():
+        try:
+            _act_by_pattern(element, acted.set)
+        except Exception:
+            pass
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(CLICK_PATTERN_TIMEOUT)
+    return acted.is_set()
+
+
+def current_rect(element, timeout=0.3):
+    """Rectángulo ACTUAL del elemento, o None si ya no está o no contesta a tiempo."""
     import threading
     box = {}
 
     def work():
         try:
-            box["ok"] = _act_by_pattern(element)
+            r = element.CurrentBoundingRectangle
+            if not element.CurrentIsOffscreen and r.right > r.left and r.bottom > r.top:
+                box["rect"] = Rect.from_ltrb(r.left, r.top, r.right, r.bottom)
         except Exception:
-            box["ok"] = False
+            pass
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
-    worker.join(CLICK_PATTERN_TIMEOUT)
-    return bool(box.get("ok"))
+    worker.join(timeout)
+    return box.get("rect")
 
 
 # --- la ventana de números ------------------------------------------------------------------
@@ -675,7 +712,7 @@ class NumberOverlay:
         for i, (x, y, w, h) in spots.items():
             x, y = x - self._bounds.x, y - self._bounds.y
             x = max(0, min(x, self._bounds.width - w))
-            y = max(0, y)
+            y = max(0, min(y, self._bounds.height - h))
             self.canvas.create_rectangle(x, y, x + w, y + h, fill="#ffeb3b", outline="black")
             self.canvas.create_text(x + w // 2, y + h // 2, text=str(i + 1), font=font, fill="black")
 
@@ -705,7 +742,10 @@ class NumberedButtons:
         self.covered = []
         self.reason = ""          # por qué show() devolvió 0 (va al registro)
         self.active = False
+        self.window_changed = False   # el último clic no se hizo porque hay otra ventana delante
+        self._hwnd = None             # la ventana numerada
         self._timer = None
+        self._generation = 0      # cada show() y cada hide() la suben: una comprobación vieja se descarta sola
 
     @property
     def targets(self):
@@ -714,6 +754,8 @@ class NumberedButtons:
     def show(self):
         """Numera la ventana en primer plano. Devuelve cuántos elementos numeró (0 = nada o error)."""
         self.reason = ""
+        self._generation += 1     # desde ya: la comprobación de la pantalla anterior no puede redibujar la suya
+        generation = self._generation
         hwnd = user32.GetForegroundWindow()
         result, why = collect_targets(hwnd)
         # Chromium solo construye el árbol de accesibilidad de la página cuando nota un cliente, y la
@@ -732,45 +774,79 @@ class NumberedButtons:
             self.hide()
             return 0
         self.enumeration, self.covered, self.active = result, [False] * len(result.targets), True
+        self._hwnd = hwnd
         self.overlay.show(result.targets, self.covered, monitor_rect(hwnd))
         self._restart_timer()
         self.log(f"Botones: {len(result.targets)} numerados en {result.elapsed:.2f} s ({result.visited} nodos)")
+        if result.note:
+            self.log("Botones: " + result.note)
+        # los números salen YA; la comprobación de fondo (~33 ms por punto) esconde después los cubiertos
+        if any(target.is_content for target in result.targets):
+            import threading
+            threading.Thread(target=self._check_in_background, args=(result, hwnd, self.covered, generation),
+                             daemon=True).start()
         return len(result.targets)
+
+    def _check_in_background(self, result, hwnd, covered, generation):
+        def current():
+            return self.active and generation == self._generation
+        applied = check_points(result, hwnd, covered, current, self.log)
+        if applied and current():
+            self.overlay.redraw(result.targets, covered)
 
     def is_covered(self, number):
         return 1 <= number <= len(self.covered) and self.covered[number - 1]
 
     def click(self, number):
         """Hace clic en el elemento `number`. True solo si lo consiguió (entonces se sigue en el modo)."""
+        self.window_changed = False
+        self._stop_timer()   # los números no pueden apagarse a mitad del clic y de la renumeración
         targets = self.targets
         if not 1 <= number <= len(targets):
+            self._restart_timer()
             self.reason = f"el número {number} no existe (hay {len(targets)})"
             return False
         if self.is_covered(number):
+            self._restart_timer()
             self.reason = f"el número {number} estaba cubierto por otra cosa"
+            return False
+        if user32.GetForegroundWindow() != self._hwnd:
+            self.window_changed = True
+            self.reason = "la ventana cambió: estos son los números nuevos"
             return False
         target = targets[number - 1]
         # contenido web: el Invoke de UIA muchas veces no dispara el manejador de clic de la página,
         # así que va PRIMERO el clic físico. App nativa: el patrón UIA es más preciso e ignora lo que
         # tape o dónde esté el cursor, y el clic físico queda de refuerzo.
         try:
-            click_element(target.element, target.point, target.is_content)
+            if target.is_content:
+                rect = current_rect(target.element)   # la página pudo desplazarse desde que se numeró
+                moved = rect is not None and rect != target.rect
+                physical_click((rect.x + rect.width // 2, rect.y + rect.height // 2) if moved else target.point)
+                return True
+            if act_by_pattern(target.element):
+                return True
+            physical_click(target.point)
             return True
         except Exception as exc:
+            self._restart_timer()
             self.reason = f"error al hacer clic: {exc}"
             return False
 
     def hide(self):
         self.active = False
+        self._generation += 1
+        self._stop_timer()
+        self.overlay.hide()
+
+    def _stop_timer(self):
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        self.overlay.hide()
 
     def _restart_timer(self):
         import threading
-        if self._timer is not None:
-            self._timer.cancel()
+        self._stop_timer()
         self._timer = threading.Timer(AUTO_HIDE_SECONDS, self._auto_hide)
         self._timer.daemon = True
         self._timer.start()
@@ -784,151 +860,440 @@ class NumberedButtons:
                 pass
 
 
-# --- clic por nombre ("botón guardar") --------------------------------------------------------
-# Adaptado de BuscarPorNombre / ClicarPorNome de la 1.5. Aquí se busca en la ventana activa (y en sus
-# ventanas de render) un elemento clicable cuyo nombre accesible coincida, sin mayúsculas ni acentos,
-# y se hace clic SOLO si hay uno. Un clic equivocado en "Cerrar" o "Eliminar" es peor que no hacer
-# nada: con varios candidatos se avisa y se deja que el usuario elija con los números.
+# --- botones fantasma: lo que está en el árbol pero NO a la vista -------------------------------
+# Adaptado de la versión 1.5 (AplicarCamadas, AplicarSobreposicoes, ConferirPontos, PontoPreciso).
+#
+# El árbol de accesibilidad de una página trae también lo que no se ve: diálogos que la página
+# mantiene escondidos (opacity:0 no cuenta como invisible para Chromium), la lista que queda POR
+# DEBAJO de un menú abierto, la pantalla anterior viva detrás de un panel... Sin esto esos botones
+# reciben número "encima" del vídeo o del menú, "yerran la puntería y salen duplicados".
+#
+# Lo que separa lo visible del fantasma es preguntarle a Windows QUÉ HAY DE VERDAD en ese punto
+# (ElementFromPoint). Chromium responde la PRIMERA pregunta por aproximación; la respuesta precisa
+# llega en la SEGUNDA, 10 ms después (medido en la 1.5: sin la espera se equivoca hasta en 11 de 61).
+#
+# Dos momentos: ANTES de dibujar se deciden las capas y las superposiciones (pocos puntos); DESPUÉS,
+# en segundo plano, se comprueban uno a uno los puntos del contenido web (unos 33 ms cada uno): el
+# número de un botón cubierto desaparece, los demás NO cambian (renumerar a mitad de lectura sería
+# peor que el fantasma) y decir un número que desapareció no hace clic.
+# Todo se queda del lado de MANTENER números: un error o una respuesta dudosa nunca borran uno.
 
-def _search_by_name(hwnd, area, wanted):
-    """Elementos clicables visibles de la ventana cuyo nombre es `wanted`: (exactos, que lo contienen)."""
-    uc, uia = load_uia()
-    cache = _make_cache(uia)
-    walker = uia.RawViewWalker
-    queue = collections.deque()
-    queue.append(_Node(uia.ElementFromHandleBuildCache(hwnd, cache)))
-    for hr in render_windows(hwnd):
+CHECK_WAIT = 0.010        # s entre la 1ª y la 2ª pregunta del punto
+# Quitar un número es lo único irreversible a la vista del usuario, y la respuesta de Chromium sobre
+# un punto OSCILA (medido en un menú abierto: la 1.5 también pierde a veces opciones visibles). Por eso
+# "cubierto" solo vale si se repite en CONFIRM_ASKS preguntas seguidas; una sola respuesta distinta
+# basta para dejar el número. Con 1 se obtiene el comportamiento exacto de la 1.5.
+CONFIRM_ASKS = int(os.environ.get("XULIA2_CONFIRM_ASKS", "3"))
+CONFIRM_GAP = 0.015       # s entre una pregunta y su confirmación
+CHECK_CAP = 8.0           # s: tope de la comprobación de fondo
+LAYERS_CAP = 0.7          # s: tope de las capas (antes de dibujar)
+OVERLAP_CAP = 1.2         # s: tope de las superposiciones (antes de dibujar)
+ENUM_TOTAL_CAP = 3.6      # s: ENUM_TIMEOUT tiene que sobrar
+_OBJID_CLIENT = 0xFFFFFFFC
+_ROLE_DOCUMENT = 15       # ROLE_SYSTEM_DOCUMENT
+
+
+class PrecisePoint:
+    """Qué ocupa un punto de la pantalla, con dos caminos.
+
+    UIA: ElementFromPoint dos veces. Si la respuesta es el marco WinUI ("Microsoft.UI.Content.", el caso
+    de WhatsApp: WinUI 3 + WebView2) la pregunta se desvía por MSAA a la ventana de RENDER y el botón se
+    reconoce por su RECTÁNGULO. Respuestas: "OK" (es él o algo dentro), "ROUGH" (un ascendiente: la app
+    no detalla el punto), "COVERED" (otra cosa lo ocupa), "ERROR".
+    """
+
+    def __init__(self, uia, window):
+        self.uia, self.walker, self.window = uia, uia.RawViewWalker, window
+        self._msaa_roots = None
+        self.island = False        # ya se vio el marco WinUI: se va directo por MSAA
+        self.last = ""             # descripción de lo último que había en el punto (para el registro)
+
+    def classify(self, point, element, rect, own_pid, layer_rect=None, insist=False):
+        if not self.island:
+            uc, _ = load_uia()
+            pt = uc.tagPOINT(int(point[0]), int(point[1]))
+            self.uia.ElementFromPoint(pt)          # dispara la prueba precisa
+            time.sleep(CHECK_WAIT)
+            hit = self.uia.ElementFromPoint(pt)
+            if not self._is_winui_frame(hit):
+                self.last = self._describe(hit, own_pid)
+                verdict = self._classify_uia(hit, element)
+                for _ in range(CONFIRM_ASKS - 1):
+                    if verdict != "COVERED":
+                        break   # una sola respuesta distinta basta: el número se queda
+                    time.sleep(CONFIRM_GAP)
+                    verdict = self._classify_uia(self.uia.ElementFromPoint(pt), element)
+                return verdict
+            self.island = True
+        return self._classify_msaa(point, rect, layer_rect, insist)
+
+    @staticmethod
+    def _is_winui_frame(hit):
         try:
-            el = uia.ElementFromHandleBuildCache(hr, cache)
-            if el:
-                queue.append(_Node(el, in_doc=True))
+            return bool(hit) and (hit.CurrentClassName or "").startswith("Microsoft.UI.Content.")
+        except Exception:
+            return False
+
+    @staticmethod
+    def _describe(hit, own_pid):
+        """Qué había en el punto SIN el texto de la página (el diario no guarda contenido)."""
+        if not hit:
+            return "(nada)"
+        try:
+            cls = (hit.CurrentClassName or "")[:40]
+            return f"tipo={hit.CurrentControlType} cls={cls}" + (" (EL PROPIO XULIA2)" if hit.CurrentProcessId == own_pid else "")
+        except Exception as exc:
+            return f"({exc})"
+
+    def _classify_uia(self, hit, element):
+        """¿Lo que hay en el punto es el propio botón (o algo dentro)? OK. ¿Un ascendiente suyo? ROUGH."""
+        if not hit:
+            return "ERROR"
+        a = hit
+        for _ in range(30):
+            if not a:
+                break
+            if self.uia.CompareElements(a, element):
+                return "OK"
+            a = self.walker.GetParentElement(a)
+        b = self.walker.GetParentElement(element)
+        for _ in range(30):
+            if not b:
+                break
+            if self.uia.CompareElements(b, hit):
+                return "ROUGH"
+            b = self.walker.GetParentElement(b)
+        return "COVERED"
+
+    # --- camino MSAA (WinUI 3 + WebView2) ---
+    def _roots(self):
+        if self._msaa_roots is None:
+            import comtypes.client
+            comtypes.client.GetModule("oleacc.dll")
+            from comtypes.gen import Accessibility as acc
+            self._msaa_roots = []
+            for h in render_windows(self.window):
+                ptr = ctypes.POINTER(acc.IAccessible)()
+                hr = ctypes.windll.oleacc.AccessibleObjectFromWindow(
+                    h, _OBJID_CLIENT, ctypes.byref(acc.IAccessible._iid_), ctypes.byref(ptr))
+                if hr == 0 and ptr:
+                    self._msaa_roots.append((window_rect(h), ptr))
+        return self._msaa_roots
+
+    def _classify_msaa(self, point, rect, layer_rect, insist):
+        root, root_rect = None, Rect()
+        for r, ptr in self._roots():
+            if r.contains_point(*point):
+                root, root_rect = ptr, r
+                break
+        if root is None:
+            self.last = "msaa: sin ventana de render en el punto"
+            return "ERROR"
+        verdict = self._msaa_once(root, root_rect, point, rect, layer_rect, CHECK_WAIT)
+        if verdict == "ROUGH" and insist:
+            verdict = self._msaa_once(root, root_rect, point, rect, layer_rect, 0.060)
+        return verdict
+
+    def _msaa_once(self, root, root_rect, point, rect, layer_rect, wait):
+        hit = self._msaa_hit(root, point, wait)
+        if hit is None:
+            self.last = "msaa: nada"
+            return "ERROR"
+        try:
+            role = hit.accRole(0)
+            role = role if isinstance(role, int) else -1
+        except Exception:
+            role = -1
+        self.last = f"msaa role={role} ({int(wait * 1000)} ms)"
+        if self._has_rect(hit, rect, 30):
+            return "OK"
+        if layer_rect is not None and not layer_rect.is_empty and self._has_rect(hit, layer_rect, 30):
+            return "OK"
+        # el DOCUMENTO entero es la respuesta aproximada: no decide (el número se queda)
+        if role == _ROLE_DOCUMENT or self._has_rect(hit, root_rect, 1):
+            return "ROUGH"
+        # lo que envuelve al botón entero no prueba que esté cubierto (el WhatsApp pone una capa
+        # transparente detrás del menú para cerrarlo con un clic fuera); solo es COVERED cuando OTRA
+        # cosa, que no lo envuelve, ocupa el punto
+        try:
+            x, y, w, h = hit.accLocation(0)
+            if Rect(x - 2, y - 2, w + 4, h + 4).contains_rect(rect):
+                return "ROUGH"
+        except Exception:
+            return "ROUGH"
+        return "COVERED"
+
+    @staticmethod
+    def _msaa_hit(root, point, wait):
+        from comtypes.gen import Accessibility as acc
+        try:
+            root.accHitTest(int(point[0]), int(point[1]))
         except Exception:
             pass
-    exact, contains, seen_points, seen_names = [], [], [], []
-    started, visited = time.time(), 0
-    while queue and time.time() - started < BFS_BUDGET and visited < MAX_NODES:
-        node = queue.popleft()
+        time.sleep(wait)
         try:
-            child = walker.GetFirstChildElementBuildCache(node.el, cache)
+            found = root.accHitTest(int(point[0]), int(point[1]))
         except Exception:
-            continue
-        while child and time.time() - started < BFS_BUDGET and visited < MAX_NODES:
-            visited += 1
+            return None
+        if isinstance(found, int):
+            if found == 0:
+                return root
             try:
-                ctype = child.CachedControlType
-                rect = _cached_rect(child)
-                rect_valid = rect.width > 1 and rect.height > 1
-                if not rect_valid or rect.intersects(area):
-                    name = child.CachedName or ""
-                    cx, cy = rect.x + rect.width // 2, rect.y + rect.height // 2
-                    # como en la 1.5 (BuscarPorNombre): cualquier elemento con nombre, visible, habilitado y
-                    # dentro de la ventana; aquí NO se poda ningún tipo (la barra de menús guarda "Archivo",
-                    # "Editar"...) ni se exige que sea interactivo: eso solo desempata más abajo
-                    if (rect_valid and name.strip() and child.CachedIsEnabled and not child.CachedIsOffscreen
-                            and area.contains_point(cx, cy)
-                            and not br.is_duplicate(seen_points, seen_names, (cx, cy), name)):
-                        hit = None
-                        if br.name_matches(name, wanted):
-                            hit = exact
-                        elif br.name_matches(name, "*" + wanted):
-                            hit = contains
-                        if hit is not None:
-                            seen_points.append((cx, cy))
-                            seen_names.append(name)
-                            target = Target(child, (cx, cy), rect, ctype, node.in_doc or ctype == br.DOCUMENT,
-                                            -1, -1, -1, -1, "")
-                            target.interactive = br.is_interactive(ctype, bool(child.CachedIsKeyboardFocusable))
-                            hit.append(target)
-                    queue.append(_Node(child, node.in_tab, node.in_doc or ctype == br.DOCUMENT))
+                return root.accChild(found).QueryInterface(acc.IAccessible)
+            except Exception:
+                return None
+        try:
+            return found.QueryInterface(acc.IAccessible)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _has_rect(accessible, target, levels):
+        """Subiendo hasta `levels` nodos desde `accessible`: ¿alguno tiene el rectángulo `target` (±2 px)?"""
+        from comtypes.gen import Accessibility as acc
+        a = accessible
+        for _ in range(levels):
+            if a is None:
+                break
+            try:
+                x, y, w, h = a.accLocation(0)
+                if (abs(x - target.x) <= 2 and abs(y - target.y) <= 2
+                        and abs(w - target.width) <= 2 and abs(h - target.height) <= 2):
+                    return True
             except Exception:
                 pass
-            child = _next(walker, child, cache)
-    return exact, contains
-
-
-def click_element(element, point, is_content, restore_cursor=False):
-    """Hace clic en un elemento. Contenido web: clic físico primero; app nativa: patrón UIA primero.
-    Con restore_cursor el puntero vuelve a donde estaba (quien apunta con la cabeza no lo pierde)."""
-    class Point(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-    before = Point()
-    user32.GetCursorPos(ctypes.byref(before))
-    try:
-        if is_content:
-            physical_click(point)
-            return True
-        if act_by_pattern(element):
-            return True
-        physical_click(point)
-        return True
-    finally:
-        if restore_cursor:
-            time.sleep(0.1)
-            user32.SetCursorPos(before.x, before.y)
-
-
-def click_by_name(name):
-    """Hace clic en el elemento clicable llamado `name` de la ventana activa.
-
-    Devuelve (estado, detalle): ("clicked", nombre) | ("none", None) | ("ambiguous", [nombres])
-    | ("error", motivo). Exactos primero; si no hay ninguno, los que contienen el nombre.
-    """
-    import threading
-    name = (name or "").strip()
-    if not name:
-        return "error", "sin nombre"
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return "error", "sin ventana en primer plano"
-    if window_pid(hwnd) == os.getpid():
-        return "error", "la ventana activa es el propio XULIA2"
-    area = window_rect(hwnd)
-    box = {}
-
-    def work():
-        try:
-            box["found"] = _search_by_name(hwnd, area, name)
-        except Exception as exc:
-            box["error"] = f"{type(exc).__name__}: {exc}"
-
-    for attempt in range(2):   # Chromium: la primera consulta puede traer solo el marco
-        box.clear()
-        worker = threading.Thread(target=work, daemon=True)
-        worker.start()
-        worker.join(ENUM_TIMEOUT)
-        if worker.is_alive():
-            return "error", "tiempo agotado buscando el elemento"
-        if "error" in box:
-            return "error", box["error"]
-        exact, contains = box["found"]
-        if (exact or contains) or class_name(hwnd) != "Chrome_WidgetWin_1":
-            break
-        time.sleep(0.5)
-    candidates = exact or contains
-    if len(candidates) > 1:
-        # un texto "Archivo" junto al botón "Archivo" no es ambigüedad: se prefieren los clicables
-        clickable = [c for c in candidates if c.interactive]
-        if clickable:
-            candidates = clickable
-    if not candidates:
-        return "none", None
-    if len(candidates) > 1:
-        names = []
-        for c in candidates:
             try:
-                names.append(c.element.CachedName)
+                parent = a.accParent
+                a = parent.QueryInterface(acc.IAccessible) if parent else None
             except Exception:
-                names.append(name)
-        return "ambiguous", names
-    target = candidates[0]
+                a = None
+        return False
+
+
+def _drop(enumeration, leaving):
+    """Quita de la enumeración los objetivos cuyo índice está en `leaving` (conserva el orden)."""
+    if leaving:
+        enumeration.targets = [t for i, t in enumerate(enumeration.targets) if i not in leaving]
+
+
+def apply_layers(uia, hwnd, enumeration):
+    """Capas (diálogos y menús): decide con 1–2 puntos por capa si está en pantalla. Capa escondida: sus
+    botones salen. Capa visible: salen los botones de la PÁGINA que quedan debajo. Devuelve un resumen."""
+    layer_rects, layer_parent, targets = enumeration.layer_rects, enumeration.layer_parent, enumeration.targets
+    if not layer_rects:
+        return ""
+    started = time.time()
+    precise = PrecisePoint(uia, hwnd)
+    hosted = enumeration.hosted
+    own_pid = os.getpid()
+    # LA PRUEBA DE QUE LA PREGUNTA FUNCIONA AQUÍ: uno o dos botones de la PÁGINA (fuera de capa) tienen
+    # que responder "es él". Si hasta ellos salen "cubierto", la pregunta está rota en esta ventana
+    # (borró todo WhatsApp en la 1.5) y las capas no deciden nada.
+    page = [i for i, t in enumerate(targets) if t.layer < 0 and t.is_content]
+    if page:
+        probe = [page[0]] if len(page) == 1 else [page[0], page[len(page) // 2]]
+        proven = False
+        for i in probe:
+            try:
+                if precise.classify(targets[i].point, targets[i].element, targets[i].rect, own_pid) != "COVERED":
+                    proven = True
+                    break
+            except Exception:
+                proven = True   # un error no prueba que esté rota
+        if not proven:
+            return (f"capas: {len(layer_rects)} -- NO APLICADAS: ni los botones de la página respondieron "
+                    f"al punto en esta ventana ({int((time.time() - started) * 1000)} ms)")
+    state = [-1] * len(layer_rects)
+    for k in range(len(layer_rects)):
+        if time.time() - started > LAYERS_CAP:
+            break   # el resto queda sin veredicto
+        own = [i for i, t in enumerate(targets) if t.layer == k]
+        if not own:
+            continue
+        sample = [own[0]] if len(own) == 1 else [own[0], own[len(own) // 2]]
+        classes = []
+        for i in sample:
+            try:
+                c = precise.classify(targets[i].point, targets[i].element, targets[i].rect, own_pid, layer_rects[k], True)
+            except Exception:
+                c = "ERROR"
+            # En apps con ventana de render propia (WhatsApp) la capa solo se CONFIRMA, nunca se condena:
+            # el punto de una opción de menú responde el botón de la página que cierra el menú.
+            if (precise.island or hosted) and c == "COVERED":
+                c = "UNSURE"
+            classes.append(c)
+            if c == "OK":
+                break
+        state[k] = br.layer_verdict(classes, len(own))
+    leaves = br.decide_by_layers([t.point for t in targets], [t.layer for t in targets], layer_parent, layer_rects, state)
+    _drop(enumeration, {i for i, gone in enumerate(leaves) if gone})
+    hidden, shown, unknown = state.count(0), state.count(1), state.count(-1)
+    return (f"capas: {len(layer_rects)} ({hidden} escondidas, {shown} en pantalla, {unknown} sin veredicto) -- "
+            f"{sum(leaves)} botones fuera, {int((time.time() - started) * 1000)} ms" + (" (por MSAA)" if precise.island else ""))
+
+
+def apply_overlaps(uia, enumeration, budget):
+    """Superposiciones (la pantalla anterior viva por debajo de un panel) y puntería (clic que caería en
+    otro botón). Un botón solo sale con PRUEBA POSITIVA: error, acierto de un tercero (la barra de tareas)
+    o la pregunta que atraviesa dejan el número."""
+    targets = enumeration.targets
+    centers, rects = [t.point for t in targets], [t.rect for t in targets]
+    covering = br.overlays_covering(centers, rects, [t.overlay for t in targets], [t.doc for t in targets],
+                                    enumeration.overlay_parent, enumeration.overlay_rects, enumeration.overlay_doc)
+    partners = br.aim_partners(centers, rects, [t.serial for t in targets], enumeration.parent_of_serial)
+    who_can_hide = [None] * len(targets)
+    under = suspects = 0
+    for i, t in enumerate(targets):
+        if covering[i] is not None and t.is_content:
+            under += 1
+            who_can_hide[i] = [enumeration.overlay_elements[k] for k in covering[i]]
+        # En WhatsApp el punto de una opción de menú responde el botón de la página que cierra el menú:
+        # un botón DENTRO de capa nunca sale por puntería allí.
+        if partners[i] is not None and not (enumeration.hosted and t.layer >= 0):
+            suspects += 1
+            who_can_hide[i] = (who_can_hide[i] or []) + [targets[j].element for j in partners[i]]
+    work = [i for i in range(len(targets)) if who_can_hide[i] is not None]
+    if not work:
+        return ""
+    summary = f"superposición: {under} botones debajo, puntería: {suspects} sospechosos"
+    if budget < 0.150:
+        return summary + ", sin tiempo antes de dibujar (queda para la comprobación de fondo)"
+    started, checked = time.time(), 0
+    walker = uia.RawViewWalker
+    uc, _ = load_uia()
+    leaving = set()
+    for i in work:
+        if time.time() - started > budget:
+            break
+        checked += 1
+        try:
+            pt = uc.tagPOINT(int(targets[i].point[0]), int(targets[i].point[1]))
+            uia.ElementFromPoint(pt)                 # la primera respuesta de Chromium es aproximada
+            time.sleep(CHECK_WAIT)
+            hit = uia.ElementFromPoint(pt)
+            decisions = 0
+            for ask in range(CONFIRM_ASKS):
+                if ask:
+                    time.sleep(CONFIRM_GAP)
+                    hit = uia.ElementFromPoint(pt)
+                step_button = step_cover = -1
+                probe = hit
+                for d in range(40):
+                    if not probe:
+                        break
+                    if uia.CompareElements(probe, targets[i].element):
+                        step_button = d
+                        break
+                    if any(uia.CompareElements(probe, other) for other in who_can_hide[i]):
+                        step_cover = d
+                        break
+                    probe = walker.GetParentElement(probe)
+                if not br.leaves_by_overlay(step_button, step_cover):
+                    break   # una sola respuesta distinta basta: el número se queda
+                decisions += 1
+            if decisions == CONFIRM_ASKS:
+                leaving.add(i)
+        except Exception:
+            pass   # una pregunta que falla no borra números
+    _drop(enumeration, leaving)
+    return f"{summary}, {checked} comprobados en {int((time.time() - started) * 1000)} ms, {len(leaving)} fuera"
+
+
+def apply_repeated_links(enumeration):
+    """Enlaces a la misma dirección: se queda el primero. SE HACE AL FINAL: después de todo lo que quita
+    números, o un enlace escondido se quedaría con el número y el visible, con la misma dirección, sin ninguno."""
+    leaves = br.repeated_links([t.ctype for t in enumeration.targets], [t.url for t in enumeration.targets])
+    _drop(enumeration, {i for i, gone in enumerate(leaves) if gone})
+    return sum(leaves)
+
+
+def find_ghosts(enumeration, hwnd, started):
+    """Capas, superposiciones y enlaces repetidos sobre una enumeración recién hecha (en el hilo de
+    enumeración, antes de dibujar). Nunca tumba la recogida: un error aquí deja la numeración de siempre."""
+    notes = []
     try:
-        click_element(target.element, target.point, target.is_content, restore_cursor=True)
+        uc, uia = load_uia()
+        try:
+            note = apply_layers(uia, hwnd, enumeration)
+            if note:
+                notes.append(note)
+        except Exception as exc:
+            notes.append(f"capas: error {exc}")
+        try:
+            left = min(OVERLAP_CAP, ENUM_TOTAL_CAP - (time.time() - started))
+            note = apply_overlaps(uia, enumeration, left)
+            if note:
+                notes.append(note)
+        except Exception as exc:
+            notes.append(f"superposición: error {exc}")
+        try:
+            removed = apply_repeated_links(enumeration)
+            if removed:
+                notes.append(f"enlaces repetidos: {removed} fuera")
+        except Exception:
+            pass
     except Exception as exc:
-        return "error", f"{type(exc).__name__}: {exc}"
+        notes.append(f"fantasmas: error {exc}")
+    enumeration.note = " | ".join(notes)
+
+
+def check_points(enumeration, hwnd, covered, still_current, log=print):
+    """Comprobación de FONDO de los puntos del contenido web, uno a uno. Rellena `covered[i]` (el número
+    se esconde) solo al final y de una vez, y solo si el resultado es plausible: una comprobación que dice
+    "casi todo está cubierto" está rota, no acertada. `still_current()` False = la pantalla cambió."""
+    targets = enumeration.targets
+    checked = covered_count = confirmed = 0
+    started, end, found, examples = time.time(), "completa", [], []
+    precise = None
     try:
-        return "clicked", target.element.CachedName
-    except Exception:
-        return "clicked", name
+        uc, uia = load_uia()
+        own_pid = os.getpid()
+        precise = PrecisePoint(uia, hwnd)
+        hosted = enumeration.hosted
+        for i, t in enumerate(targets):
+            if not still_current():
+                end = "interrumpida (la pantalla cambió)"
+                break
+            if time.time() - started > CHECK_CAP:
+                end = f"paró en el tope de {CHECK_CAP:.0f} s"
+                break
+            try:
+                owner = user32.WindowFromPoint(wintypes.POINT(t.point[0], t.point[1]))
+                point_is_ours = bool(owner) and window_pid(owner) == own_pid
+            except Exception:
+                point_is_ours = False
+            if not br.should_check(True, t.is_content, point_is_ours):
+                continue
+            try:
+                c = precise.classify(t.point, t.element, t.rect, own_pid)
+            except Exception:
+                c = "ERROR"
+            # WhatsApp: el punto atraviesa menús y diálogos; un botón DENTRO de capa nunca se borra aquí
+            if (precise.island or hosted) and t.layer >= 0 and c == "COVERED":
+                c = "UNSURE"
+            checked += 1
+            confirmed += c == "OK"
+            if br.number_goes_away(c):
+                found.append(i)
+                # diagnóstico de los números escondidos: número, tipo del botón y lo que hay en su punto
+                # (solo tipo y clase, nunca nombres ni texto de la página)
+                if len(examples) < 30:
+                    examples.append(f"n{i + 1} tipo={t.ctype} -> {precise.last}")
+    except Exception as exc:
+        end = f"error: {exc}"
+    if precise is not None and precise.island:
+        end += " (por MSAA: marco WinUI)"
+    plausible = br.check_is_plausible(checked, len(found), confirmed)
+    applied = 0
+    if plausible and still_current():
+        for i in found:
+            covered[i] = True
+        applied = len(found)
+    log(f"Botones: comprobación {end} -- {checked} de {len(targets)} comprobados en "
+        f"{int((time.time() - started) * 1000)} ms, {confirmed} confirmados en pantalla, {applied} cubiertos escondidos"
+        + ("" if plausible else f" -- DESCARTADA: {len(found)} de {checked} cubiertos no es plausible, no se escondió ningún número")
+        + (f" | en el punto: {' ; '.join(examples)}" if examples else ""))
+    return applied
 
 
 if __name__ == "__main__":   # sonda: python numbered_buttons.py [hwnd]   (sin argumento, la ventana activa)
