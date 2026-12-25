@@ -1155,6 +1155,11 @@ class VoiceControlAssistant:
         try:
             display = (text or "")[:50]
             eng = (engine or "unknown")
+            if getattr(self, 'dictation_mode', False):
+                # lo dictado es texto privado: ni en el aviso (que Windows guarda en su centro de
+                # notificaciones) ni en la consola
+                print(f"Xulia2: [{eng}] dictado, {len(text or '')} caracteres")
+                return
             cmd = self._get_recognized_command(text)
             cmd_text = cmd if cmd else "no reconocido"
             msg = f"[{eng}] {display}\ncomando: {cmd_text}"
