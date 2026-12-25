@@ -32,7 +32,7 @@ import traceback
 from collections import OrderedDict
 import webbrowser
 import tempfile
-from speech import Speaker, speech_enabled
+from speech import Speaker, speech_enabled, speech_volume
 
 # Default patterns used when no external patterns file is present
 DEFAULT_PATTERNS = {
@@ -426,8 +426,7 @@ class VoiceControlAssistant:
         self.language = "es-ES"
         # Voz de respuesta: avisos hablados de los eventos importantes (ver speech.py). Apagable con
         # [general] voz = no en %APPDATA%\Xulia2\config.ini o con XULIA2_VOZ=0.
-        self.speaker = Speaker(lambda: self.language, enabled=speech_enabled(),
-                               volume=int(os.environ.get('XULIA2_VOZ_VOLUMEN', '100')), log=print)
+        self.speaker = Speaker(lambda: self.language, enabled=speech_enabled(), volume=speech_volume(), log=print)
         # Prefer Vosk by default if you have local Vosk models under ./models
         # Change to 'sphinx' or 'google' if you prefer those engines.
         self.recognition_engine = "vosk"  # auto, vosk, google or sphinx
@@ -1347,14 +1346,13 @@ class VoiceControlAssistant:
                     traceback.print_exc()
                     continue
 
-                # lo que se captó mientras hablaba la voz de respuesta (o su cola) es la propia voz
+                # quita del audio la voz de respuesta que el micrófono haya oído
                 try:
-                    captured_end = time.time()
-                    captured = len(audio.frame_data) / float(audio.sample_rate * audio.sample_width)
-                    if self.speaker.overlaps(captured_end - captured, captured_end):
-                        continue
-                except Exception:
-                    pass
+                    audio = self.speaker.without_own_voice(audio, time.time())
+                except Exception as exc:
+                    print("No se pudo quitar la voz de respuesta del audio:", exc)
+                if audio is None:
+                    continue
 
                 engine_used, text = self._recognize_audio(audio)
                 if not text:
