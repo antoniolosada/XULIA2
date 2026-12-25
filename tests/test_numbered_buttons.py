@@ -3,6 +3,7 @@ Sin ventanas ni ratón: python -m unittest discover -s tests
 """
 import os
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -105,7 +106,7 @@ class Clicking(unittest.TestCase):
         buttons = nb.NumberedButtons(mock.Mock(), lambda: None, log=lambda *a: None)
         self.addCleanup(buttons.hide)
         rect = nb.Rect.from_ltrb(10, 10, 60, 30)
-        buttons.enumeration = mock.Mock(targets=[mock.Mock(element=element, is_content=is_content, rect=rect, point=(35, 20))])
+        buttons.enumeration = mock.Mock(reload_button=None, targets=[mock.Mock(element=element, is_content=is_content, rect=rect, point=(35, 20))])
         buttons.covered, buttons.active, buttons._hwnd = [False], True, self.WINDOW
         return buttons
 
@@ -149,11 +150,137 @@ class Clicking(unittest.TestCase):
         self.assertFalse(buttons.click(7))
         self.assertIsNotNone(buttons._timer)
 
+    def test_a_number_said_before_these_numbers_is_not_clicked(self):
+        buttons = self.controller(_Element())
+        buttons.numbered_at = 1000.0
+        self.assertFalse(buttons.click(1, said_at=999.0))
+        self.assertEqual(self.clicks, [])
+        self.assertTrue(buttons.click(1, said_at=1001.0))
+
     def test_a_click_that_windows_refuses_is_reported(self):
         nb.user32.SendInput = lambda *a: 0
         nb.user32.GetSystemMetrics = lambda index: 1000
         with self.assertRaises(OSError):
             nb._send_mouse((10, 10), 0)
+
+
+class Completing(unittest.TestCase):
+    """La pantalla sigue cambiando después de numerar. `screen` es lo que ve cada lectura."""
+    PAGE = 700
+
+    def setUp(self):
+        self.screen, self.cut, self.front, self.title, self.hint, self.reads = [], False, self.PAGE, "Correo", "", 0
+        self.drawn = []
+        overlay = mock.Mock()
+        overlay.show = lambda targets, hidden, bounds: self.drawn.append([None if gone else t.point for t, gone in zip(targets, hidden)])
+        reload_button = mock.Mock(GetCurrentPropertyValue=lambda prop: self.hint)
+
+        def collect_targets(hwnd, *rest):
+            self.reads += 1
+            result = nb.Enumeration()
+            result.targets = [mock.Mock(point=p, rect=nb.Rect(p[0], p[1], 40, 20), is_content=False) for p in self.screen]
+            result.points, result.cut, result.reload_button = list(self.screen), self.cut, reload_button
+            return (result, "") if result.targets else (None, "nada")
+
+        user32 = mock.Mock(GetForegroundWindow=lambda: self.front)
+        for name, value in (("collect_targets", collect_targets), ("user32", user32), ("class_name", lambda hwnd: ""), ("monitor_rect", lambda hwnd: None),
+                            ("window_title", lambda hwnd: self.title), ("RENEW_WAIT", 0.02), ("OLD_PAGE_CAP", 0.3), ("FOLLOW_PAUSE", 0.03),
+                            ("FOLLOW_CAP", 1.0), ("FOLLOW_LOADING_CAP", 0.6)):
+            patcher = mock.patch.object(nb, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.loaded = []
+        self.buttons = nb.NumberedButtons(mock.Mock(), lambda: None, log=lambda *a: None, on_page_loaded=self.loaded.append)
+        self.buttons.overlay = overlay
+        self.addCleanup(self.buttons.hide)
+
+    def row(self, count, y=100):
+        return [(60 * i, y) for i in range(count)]
+
+    def wait(self, condition, seconds=2):
+        limit = time.time() + seconds
+        while time.time() < limit and not condition():
+            time.sleep(0.01)
+        return condition()
+
+    def test_the_rest_of_a_page_gets_numbers_without_moving_the_others(self):
+        self.screen = self.row(4)
+        self.assertEqual(self.buttons.show(), 4)
+        since = self.buttons.numbered_at
+        self.screen = self.row(2, y=300) + self.row(4)
+        self.assertTrue(self.wait(lambda: len(self.drawn) == 2))
+        self.assertEqual(self.drawn[1], self.row(4) + self.row(2, y=300))
+        self.assertEqual(self.buttons.numbered_at, since, "los números ya leídos siguen valiendo")
+
+    def test_a_quiet_screen_is_read_twice_and_never_redrawn(self):
+        self.screen = self.row(5)
+        self.buttons.show()
+        self.assertTrue(self.wait(lambda: self.reads == 3))
+        time.sleep(0.15)
+        self.assertEqual((self.reads, len(self.drawn)), (3, 1))
+
+    def test_an_element_that_left_is_not_clicked(self):
+        self.screen = self.row(5)
+        self.buttons.show()
+        self.screen = self.row(5)[:2] + self.row(5)[3:]
+        self.assertTrue(self.wait(lambda: len(self.drawn) == 2))
+        self.assertIsNone(self.drawn[1][2])
+        self.assertFalse(self.buttons.click(3))
+
+    def test_a_reading_cut_short_proves_nothing(self):
+        self.screen = self.row(5)
+        self.buttons.show()
+        self.screen, self.cut = self.row(2), True
+        self.assertTrue(self.wait(lambda: self.reads == 4))
+        time.sleep(0.1)
+        self.assertEqual(len(self.drawn), 1)
+
+    def test_something_that_never_stops_moving_is_left_alone(self):
+        self.screen = self.row(5)
+        with mock.patch.object(nb, "with_stable_numbers", lambda shown, vacant, result: (result, vacant)):
+            self.buttons.show()
+            limit = time.time() + 1
+            while time.time() < limit and self.reads < 30:
+                self.screen = self.row(5, y=100 + 10 * self.reads)
+                time.sleep(0.005)
+        self.assertLessEqual(len(self.drawn), 1 + nb.FOLLOW_REDRAWS)
+
+    def test_closing_stops_it(self):
+        self.screen = self.row(4)
+        self.buttons.show()
+        self.buttons.hide()
+        self.screen = self.row(6)
+        time.sleep(0.15)
+        self.assertEqual(len(self.drawn), 1)
+
+    def test_the_old_page_is_not_numbered_after_a_click(self):
+        self.screen = self.row(4)
+        self.buttons.show()
+        self.buttons._title_before, self.hint = self.title, "Detener la carga de esta página"
+        def arrives():
+            time.sleep(0.12)
+            self.screen, self.title, self.hint = self.row(6, y=500), "Mensaje", ""
+        threading.Thread(target=arrives, daemon=True).start()
+        self.assertEqual(self.buttons.renew_after_click(), 6)
+        self.assertFalse(self.buttons.page_loading)
+
+    def test_a_slow_site_is_numbered_when_it_arrives(self):
+        self.screen = self.row(4)
+        self.buttons.show()
+        self.buttons._title_before, self.hint = self.title, "Stop loading this page"
+        self.assertEqual(self.buttons.renew_after_click(), 4)
+        self.assertTrue(self.buttons.page_loading)
+        self.screen, self.title, self.hint = self.row(6, y=500), "Mensaje", ""
+        self.assertTrue(self.wait(lambda: self.loaded))
+        self.assertEqual((self.loaded, self.drawn[-1]), ([True], self.row(6, y=500)))
+
+    def test_a_site_that_never_answers_is_reported(self):
+        self.screen = self.row(4)
+        self.buttons.show()
+        self.buttons._title_before, self.hint = self.title, "Parar de carregar esta página"
+        self.buttons.renew_after_click()
+        self.assertTrue(self.wait(lambda: self.loaded))
+        self.assertEqual(self.loaded, [False])
 
 
 class EveryNumber(unittest.TestCase):
