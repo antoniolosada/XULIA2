@@ -613,9 +613,14 @@ def act_by_pattern(element):
     hasta que se cierra, y uno que cierra su ventana puede dar error después de cerrarla. Un clic físico de
     refuerzo caería entonces en el diálogo nuevo o en la ventana de debajo."""
     import threading
-    acted = threading.Event()
-    _in_time(lambda: _act_by_pattern(element, acted.set), CLICK_PATTERN_TIMEOUT)
-    return acted.is_set()
+    turn = threading.Lock()   # quien lo toma primero actúa: el patrón o, si no llegó a tiempo, el clic físico
+
+    def acting():
+        if not turn.acquire(blocking=False):
+            raise TimeoutError("tarde: ya se hizo el clic físico")
+
+    _in_time(lambda: _act_by_pattern(element, acting), CLICK_PATTERN_TIMEOUT)
+    return not turn.acquire(blocking=False)
 
 
 def _rect_now(element):

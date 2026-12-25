@@ -77,8 +77,8 @@ class ShowPattern(unittest.TestCase):
 
 class _Element:
     """Elemento UIA falso: `invoke` es lo que hace su Invoke (None = no admite ningún patrón)."""
-    def __init__(self, invoke=None, rect=(10, 10, 60, 30)):
-        self.invoke, self.rect = invoke, rect
+    def __init__(self, invoke=None, rect=(10, 10, 60, 30), answers_in=0):
+        self.invoke, self.rect, self.answers_in = invoke, rect, answers_in
         self.CurrentIsOffscreen = False
 
     @property
@@ -87,6 +87,7 @@ class _Element:
         return mock.Mock(left=left, top=top, right=right, bottom=bottom)
 
     def GetCurrentPattern(self, pattern_id):
+        time.sleep(self.answers_in)
         if self.invoke and pattern_id == nb._PATTERN_INVOKE:
             return mock.Mock(QueryInterface=lambda interface: mock.Mock(Invoke=self.invoke))
         return None
@@ -97,7 +98,7 @@ class Clicking(unittest.TestCase):
 
     def setUp(self):
         self.clicks, self.foreground = [], self.WINDOW
-        for name, value in (("physical_click", self.clicks.append), ("load_uia", lambda: (mock.MagicMock(), None)),
+        for name, value in (("start_com", lambda: None), ("physical_click", self.clicks.append), ("load_uia", lambda: (mock.MagicMock(), None)),
                             ("CLICK_PATTERN_TIMEOUT", 0.2), ("user32", mock.Mock(GetForegroundWindow=lambda: self.foreground))):
             patcher = mock.patch.object(nb, name, value)
             patcher.start()
@@ -124,6 +125,12 @@ class Clicking(unittest.TestCase):
             raise OSError("la ventana ya no existe")
         self.assertTrue(self.controller(_Element(invoke)).click(1))
         self.assertEqual(self.clicks, [])
+
+    def test_a_program_that_answers_late_is_not_clicked_twice(self):
+        acted = []
+        self.assertTrue(self.controller(_Element(lambda: acted.append(1), answers_in=0.4)).click(1))
+        time.sleep(0.5)          # el patrón llega cuando el clic físico ya se hizo
+        self.assertEqual((self.clicks, acted), ([(35, 20)], []))
 
     def test_without_a_pattern_the_physical_click_is_used(self):
         self.assertTrue(self.controller(_Element()).click(1))
