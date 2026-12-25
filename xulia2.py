@@ -29,6 +29,7 @@ except Exception:
             except Exception:
                 pass
 import traceback
+import unicodedata
 from collections import OrderedDict
 import webbrowser
 import tempfile
@@ -41,6 +42,7 @@ DEFAULT_PATTERNS = {
     "dictation_on": r"\b(modo dictado)\b",
     "dictation_off": r"\b(salir(?: del| de)?(?: el)? modo(?: de)? dictado|salir(?: del| de)? dictado|fin(?: del| de)? dictado|terminar(?: el)? dictado|sair(?: do| de)?(?: modo(?: de)?)? ditado|sair(?: do| de)? ditado|terminar ditado|fim(?: do)? ditado|parar ditado)\b",
     "grid_show": r"\b(mostrar rejilla|mostrar grade|abrir rejilla|abrir grade)\b",
+    "grid_fine": r"\b(?:posici[oó]n|posi[cç][aã]o)\s+([1-9])\b",
     "grid_hide": r"\b(ocultar rejilla|fechar grade|cerrar rejilla|cerrar grade)\b",
     "buttons_show": r"\b(mostrar botones|mostrar bot[oó]nes|ense[nñ]ar botones|buttons show|show buttons)\b",
     "hide_help": r"\b(ocultar ayuda|cerrar ayuda|ocultar la ayuda|cerrar la ayuda)\b",
@@ -122,6 +124,36 @@ DEFAULT_PATTERNS = {
 
 
 
+_NUMBER_WORDS = {word: value for value, words in {
+    1: "uno un una um uma", 2: "dos dois duas", 3: "tres", 4: "cuatro quatro", 5: "cinco", 6: "seis", 7: "siete sete", 8: "ocho oito",
+    9: "nueve nove", 10: "diez dez", 11: "once onze", 12: "doce doze", 13: "trece treze", 14: "catorce catorze quatorze",
+    15: "quince quinze", 16: "dieciseis dezesseis dezasseis", 17: "diecisiete dezessete dezassete", 18: "dieciocho dezoito",
+    19: "diecinueve dezenove dezanove", 20: "veinte vinte", 21: "veintiuno veintiun", 22: "veintidos", 23: "veintitres", 24: "veinticuatro",
+    25: "veinticinco", 26: "veintiseis", 27: "veintisiete", 28: "veintiocho", 29: "veintinueve", 30: "treinta trinta",
+    40: "cuarenta quarenta", 50: "cincuenta cinquenta", 60: "sesenta sessenta", 70: "setenta", 80: "ochenta oitenta", 90: "noventa",
+    100: "cien ciento cem cento", 200: "doscientos duzentos", 300: "trescientos trezentos"}.items() for word in words.split()}
+
+
+def number_from_words(phrase):
+    """Número (1-399) si la frase ENTERA es un número en cifras o en palabras, en español o portugués; si no, None.
+
+    Vosk siempre devuelve palabras ("cuarenta y cinco") y Google a veces cifras ("45")."""
+    text = "".join(c for c in unicodedata.normalize("NFD", (phrase or "").lower()) if not unicodedata.combining(c))
+    words = text.split()
+    if len(words) == 1 and words[0].isdigit():
+        return int(words[0]) or None
+    total, limit = 0, 1000   # cada palabra tiene que ser menor que la anterior: centenas, decenas, unidades
+    for i, word in enumerate(words):
+        if word in ("y", "e") and 0 < i < len(words) - 1:
+            continue
+        value = _NUMBER_WORDS.get(word)
+        if value is None or value >= limit:
+            return None
+        total += value
+        limit = 100 if value >= 100 else 10 if value >= 20 and value % 10 == 0 else 1
+    return total or None
+
+
 class GridOverlay:
     """Rejilla numerada (20x15) con ajuste fino 3x3 dentro de la casilla elegida.
 
@@ -132,7 +164,7 @@ class GridOverlay:
 
     La ventana vive en el hilo de Tk de XULIA2 (por `_tk_queue`), no pide el foco y deja pasar el ratón.
     """
-    FINE_SECONDS = 8
+    FINE_SECONDS = 15   # incluye decir la posición, la pausa que cierra la frase y la espera del reconocedor
     IDLE_SECONDS = 30
     # sin foco, fuera de Alt+Tab y con el ratón "a través" (WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE)
     _NO_FOCUS_STYLE = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
@@ -149,6 +181,7 @@ class GridOverlay:
         self.window = None
         self.canvas = None
         self._timer = None
+        self._lock = threading.RLock()   # el temporizador cierra desde su propio hilo
 
     def configure_tk(self, tk_queue, tk_root_getter):
         self._queue = tk_queue
@@ -156,19 +189,21 @@ class GridOverlay:
 
     # --- API (cualquier hilo) ---
     def show(self, legend=""):
-        self.visible = True
-        self.selected = None
-        self._queue.put((self._show, (legend,), {}))
-        self._restart_timer(self.IDLE_SECONDS)
+        with self._lock:
+            self.visible = True
+            self.selected = None
+            self._queue.put((self._show, (legend,), {}))
+            self._restart_timer(self.IDLE_SECONDS)
 
     def hide(self):
-        self.visible = False
-        self.selected = None
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        if self._queue is not None:
-            self._queue.put((self._hide, (), {}))
+        with self._lock:
+            was_visible, self.visible = self.visible, False
+            self.selected = None
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if was_visible and self._queue is not None:
+                self._queue.put((self._hide, (), {}))
 
     def select(self, cell):
         """Resalta la casilla y dibuja su subrejilla 1-9."""
@@ -199,12 +234,16 @@ class GridOverlay:
     def _restart_timer(self, seconds):
         if self._timer is not None:
             self._timer.cancel()
-        self._timer = threading.Timer(seconds, self._auto_close)
-        self._timer.daemon = True
-        self._timer.start()
+        self._timer = threading.Timer(seconds, lambda: self._auto_close(timer))
+        timer = self._timer
+        timer.daemon = True
+        timer.start()
 
-    def _auto_close(self):
-        self.hide()
+    def _auto_close(self, timer):
+        with self._lock:
+            if self._timer is not timer:
+                return   # venció justo cuando se volvió a usar la rejilla
+            self.hide()
         if self.on_auto_close:
             try:
                 self.on_auto_close()
@@ -243,17 +282,30 @@ class GridOverlay:
         for c in range(1, self.cols):
             x = int(width * c / self.cols)
             canvas.create_line(x, 0, x, height, fill="white", width=2)
+        # tamaños en píxeles (fuente negativa), proporcionales a la casilla: en puntos crecían con la escala de Windows
+        number_px = max(12, int(height / self.rows * 0.24))
         for r in range(self.rows):
             for c in range(self.cols):
                 canvas.create_text(int(width * c / self.cols) + 6, int(height * r / self.rows) + 4,
-                                   text=str(r * self.cols + c + 1), fill="white", font=("Arial", 11, "bold"), anchor="nw")
+                                   text=str(r * self.cols + c + 1), fill="white", font=("Arial", -number_px, "bold"), anchor="nw")
         if legend:
-            box = canvas.create_text(width // 2, 30, text=legend, fill="white", font=("Arial", 16, "bold"))
-            x0, y0, x1, y1 = canvas.bbox(box)
-            back = canvas.create_rectangle(x0 - 14, y0 - 6, x1 + 14, y1 + 6, fill="black", outline="white")
-            canvas.tag_lower(back, box)
+            self._draw_legend(legend, width, top=4 + int(number_px * 1.6), bottom=height // self.rows - 2)
         self.window.deiconify()
         self.window.lift()
+
+    def _draw_legend(self, legend, width, top, bottom):
+        """La leyenda, en el hueco de la primera fila que queda DEBAJO de sus números: no tapa ninguno."""
+        canvas = self.canvas
+        for size in range(max(10, int((bottom - top) * 0.62)), 8, -1):
+            box = canvas.create_text(width // 2, (top + bottom) // 2, text=legend, fill="white", font=("Arial", -size, "bold"))
+            x0, _, x1, _ = canvas.bbox(box)
+            if x1 - x0 <= width - 40:
+                break
+            canvas.delete(box)
+        else:
+            return
+        back = canvas.create_rectangle(x0 - 12, top, x1 + 12, bottom, fill="black", outline="white")
+        canvas.tag_lower(back, box)
 
     def _draw_selection(self, cell):
         if self.window is None or self.canvas is None or not self.visible:
@@ -268,12 +320,12 @@ class GridOverlay:
             y = top + (bottom - top) * i / 3
             canvas.create_line(x, top, x, bottom, fill="yellow", width=1, tags="sel")
             canvas.create_line(left, y, right, y, fill="yellow", width=1, tags="sel")
-        size = max(9, int(min(right - left, bottom - top) / 3 * 0.55))
+        size = max(11, int(min(right - left, bottom - top) / 3 * 0.8))
         for position in range(1, 10):
             sub_col, sub_row = (position - 1) % 3, (position - 1) // 3
             cx = left + (right - left) * (sub_col + 0.5) / 3
             cy = top + (bottom - top) * (sub_row + 0.5) / 3
-            canvas.create_text(cx, cy, text=str(position), fill="yellow", font=("Arial", size, "bold"), tags="sel")
+            canvas.create_text(cx, cy, text=str(position), fill="yellow", font=("Arial", -size, "bold"), tags="sel")
 
     def _hide(self):
         if self.window is not None:
@@ -1165,6 +1217,8 @@ class VoiceControlAssistant:
         if pending and repeat_count == 1 and key not in self._repeatable_command_keys:
             self.notify('El siguiente comando no admite repetición', toast=False)
 
+        if key in self._CLOSES_GRID and self.grid.visible:
+            self.grid.hide()   # otro modo: los números que se digan ya no son casillas
         handled = False
         for _ in range(repeat_count):
             handled = handler(match, text, normalized)
@@ -1484,7 +1538,7 @@ class VoiceControlAssistant:
                 pass
             return
         # Con la rejilla abierta: "cancelar", un número (casilla o posición) o cualquier otro comando
-        if self.grid.visible and self._handle_grid_mode(text, stripped):
+        if self.grid.visible and not self.dictation_mode and self._handle_grid_mode(text, stripped):
             return
         # While numbered button mode is active, a spoken number selects a
         # target and must not be interpreted as another global command.
@@ -1924,7 +1978,9 @@ class VoiceControlAssistant:
                     pass
 
     # --- Rejilla: casilla -> posición 1-9 dentro de ella (ver GridOverlay) ---
-    _GRID_CANCEL = re.compile(r"\b(cancelar|volver|voltar)\b", re.I)
+    _GRID_CANCEL = re.compile(r"\s*(cancelar|volver|voltar)\s*", re.I)
+    _GRID_NUMBER = re.compile(r"\s*(?:(?P<cell>casilla|celda|c[ée]lula)|(?P<fine>posici[oó]n|posi[cç][aã]o)|n[úu]mero)?\s*(?P<number>.+?)\s*", re.I)
+    _CLOSES_GRID = {"dictation_on", "modo_deletrear", "buttons_show", "deactivate", "pause"}
 
     def _grid_legend(self):
         if (self.language or "").lower().startswith("pt"):
@@ -1962,10 +2018,9 @@ class VoiceControlAssistant:
 
     def _handle_grid_fine(self, match, text, normalized):
         """"posición 7": afina dentro de la casilla elegida y cierra la rejilla."""
-        try:
-            position = int(match.group(1))
-        except Exception:
-            return False
+        return self._move_to_grid_position(int(match.group(1)))
+
+    def _move_to_grid_position(self, position):
         if not 1 <= position <= 9:
             self.notify("La posición va de 1 a 9")
             return True
@@ -1984,23 +2039,16 @@ class VoiceControlAssistant:
     def _handle_grid_mode(self, text, stripped):
         """Con la rejilla abierta: "cancelar" la cierra; un número solo elige casilla (1-300) o, si ya hay una
         elegida, posición (1-9). True si la frase quedó consumida; False para que siga su camino normal."""
-        if self._GRID_CANCEL.search(stripped):
+        if self._GRID_CANCEL.fullmatch(stripped or ""):
             self.grid.hide()
             self.notify("Rejilla cerrada")
             return True
-        match = re.fullmatch(r"\s*(?:n[úu]mero\s+)?(\d{1,3})\s*", stripped or "")
-        number = int(match.group(1)) if match else self._parse_spoken_number((stripped or "").strip())
+        match = self._GRID_NUMBER.fullmatch(stripped or "")
+        number = number_from_words(match.group("number")) if match else None
         if not number:
             return False
-        cell = self.grid.selected
-        if cell and 1 <= number <= 9:
-            x, y = self.grid.sub_center(cell, number)
-            try:
-                pyautogui.moveTo(x, y, duration=0.15)
-            finally:
-                self.grid.hide()
-            self.notify(f"Cursor en la posición {number} de la casilla {cell}", toast=False)
-            return True
+        if match.group("fine") or (self.grid.selected and number <= 9 and not match.group("cell")):
+            return self._move_to_grid_position(number)
         return self._click_grid_cell(number)
 
     def _set_mouse_speed(self, level: int):
