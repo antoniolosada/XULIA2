@@ -288,6 +288,20 @@ class RemadeLists(unittest.TestCase):
         self.assertEqual(self.check(exists=True), [False, False, True, True])
 
 
+class DeepPages(unittest.TestCase):
+    """Word en internet: el botón está 41 niveles por debajo de la ventana, y el punto responde a veces la raíz de la
+    página, 32 niveles por encima. Con un tope de 30 eso pasaba por "otra cosa lo tapa" y el botón perdía el número."""
+    def test_a_distant_ancestor_does_not_cover_the_button(self):
+        parents = {f"n{i}": f"n{i - 1}" for i in range(1, 42)}
+        parents.update(icono="n41", vecino="n20", bucle="bucle")
+        uia = mock.Mock(CompareElements=lambda a, b: a == b)
+        uia.RawViewWalker.GetParentElement = parents.get
+        precise = nb.PrecisePoint(uia, 0)
+        for hit, element, expected in (("n9", "n41", "ROUGH"), ("n0", "n41", "ROUGH"), ("icono", "n41", "OK"), ("icono", "n5", "OK"),
+                                       ("vecino", "n41", "COVERED"), ("bucle", "n41", "COVERED"), (None, "n41", "ERROR")):
+            self.assertEqual(precise._classify_uia(hit, element), expected, (hit, element))
+
+
 class OldChecks(unittest.TestCase):
     """La comprobación de la página anterior termina cuando ya se numeró otra ventana."""
     def test_it_does_not_redraw_the_old_numbers(self):
