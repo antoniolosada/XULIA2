@@ -65,6 +65,37 @@ class LayoutLabels(unittest.TestCase):
         self.assertEqual(list(spots), [1])
 
 
+class AboveTheMenus(unittest.TestCase):
+    """Ventanas de verdad, fuera de la pantalla: entre dos "siempre encima" gana la última que llegó."""
+    def test_a_menu_opened_later_does_not_cover_the_numbers(self):
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("sin escritorio")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        overlay = nb.NumberOverlay(mock.Mock(), lambda: root)
+        bounds = Rect(-4000, -4000, 200, 100)
+        overlay._show([], [], bounds)
+        menu = tk.Toplevel(root)
+        menu.overrideredirect(True)
+        menu.attributes("-topmost", True)
+        menu.geometry("150x80+-4000+-4000")
+
+        def above(one, other):
+            return root.tk.call("wm", "stackorder", one, "isabove", other)
+        for hidden_first in (False, True):      # el seguimiento redibuja sin ocultar; tras un clic se oculta antes
+            menu.lift()
+            root.update()
+            self.assertTrue(above(menu, overlay.window), "el menú no quedó encima: la prueba no prueba nada")
+            if hidden_first:
+                overlay._hide()
+            overlay._show([], [], bounds)
+            root.update()
+            self.assertTrue(above(overlay.window, menu), hidden_first)
+
+
 class ShowPattern(unittest.TestCase):
     """La palabra suelta "botones"/"botões" abre (o renueva) el modo; con un nombre detrás es otro comando."""
 

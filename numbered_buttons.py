@@ -938,7 +938,7 @@ class NumberOverlay:
         user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
         user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, user32.GetWindowLongW(hwnd, _GWL_EXSTYLE) | _NO_FOCUS_STYLE)
         self._draw(targets, hidden)
-        self.window.deiconify()
+        self.window.deiconify()   # y la sube: un menú abierto también es "siempre encima" y, si llegó después, los taparía
 
     def _draw(self, targets, hidden):
         if self.window is None or self.canvas is None:
